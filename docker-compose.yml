@@ -1,0 +1,17 @@
+services:
+  taskbot:
+    build: .
+    restart: unless-stopped
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN}
+      # Leave empty on a server outside Iran; set only if Telegram is blocked there
+      PROXY_URL: ${PROXY_URL:-}
+      DIGEST_TIME: ${DIGEST_TIME:-09:00}
+      # Empty = SQLite in /data. Set to use PostgreSQL, e.g.
+      # postgresql://user:password@host:5432/dbname
+      DATABASE_URL: ${DATABASE_URL:-}
+    volumes:
+      - taskbot-data:/data
+
+volumes:
+  taskbot-data:

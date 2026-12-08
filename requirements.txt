@@ -1,0 +1,3 @@
+python-telegram-bot[socks,job-queue]>=21.0
+tzdata
+psycopg[binary]>=3.1

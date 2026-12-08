@@ -1,0 +1,8 @@
+{
+  "functions": {
+    "api/*.py": { "maxDuration": 30 }
+  },
+  "crons": [
+    { "path": "/api/cron", "schedule": "30 5 * * *" }
+  ]
+}
