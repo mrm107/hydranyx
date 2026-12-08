@@ -653,10 +653,40 @@ async def can_edit(bot, task, user_id):
 
 
 async def safe_delete(bot, chat_id, message_id):
+    """Delete a message; return True if it is gone (deleted or never existed)."""
     if not message_id:
-        return
+        return True
     try:
         await bot.delete_message(chat_id, message_id)
+        return True
+    except TelegramError as exc:
+        err = str(exc).lower()
+        if "not found" in err:  # already deleted by someone
+            return True
+        logger.info("Could not delete message %s in %s: %s", message_id, chat_id, exc)
+        return False
+
+
+async def retire_card(bot, chat_id, message_id, note, link=None):
+    """Remove an old task card. Bots can't delete messages older than 48 hours,
+    so if deletion fails, overwrite the old card with a short stub (no buttons)."""
+    if await safe_delete(bot, chat_id, message_id):
+        return
+    text = note + (f"\n<a href=\"{link}\">مشاهده کارت ←</a>" if link else "")
+    for edit in (
+        lambda: bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text,
+                                      parse_mode=ParseMode.HTML, disable_web_page_preview=True),
+        lambda: bot.edit_message_caption(chat_id=chat_id, message_id=message_id, caption=text,
+                                         parse_mode=ParseMode.HTML),
+    ):
+        try:
+            await edit()
+            return
+        except TelegramError as exc:
+            if "not modified" in str(exc).lower():
+                return
+    try:  # last resort: at least drop the buttons
+        await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
     except TelegramError:
         pass
 
@@ -884,7 +914,7 @@ async def publish(context, task, markup=None, fallback_thread=None):
                 return
             logger.warning("Edit failed for task %s, reposting: %s", task["id"], exc)
 
-    await safe_delete(bot, chat_id, task["message_id"])
+    old_message_id = task["message_id"]
     thread = target if target is not None else (task["thread_id"] or fallback_thread)
     async def send_card(thread_id):
         common = dict(chat_id=chat_id, parse_mode=ParseMode.HTML, reply_markup=markup, message_thread_id=thread_id)
@@ -906,6 +936,13 @@ async def publish(context, task, markup=None, fallback_thread=None):
         "UPDATE tasks SET message_id = ?, thread_id = ?, card_att = ? WHERE id = ?",
         (sent.message_id, sent.message_thread_id if sent.is_topic_message else None, media_id, task["id"]),
     )
+    # Remove the old card only after the new one exists (fallback: stub if older than 48h)
+    if old_message_id and old_message_id != sent.message_id:
+        await retire_card(
+            bot, chat_id, old_message_id,
+            f"↪️ تسک #{task['id']} منتقل شد به {STATUS_LABEL[task['status']]}",
+            msg_link(chat_id, sent.message_id),
+        )
 
 
 async def refresh(context, task_id, chat_id, markup_fn=None):
@@ -1342,7 +1379,16 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer(ok)
         else:
             await q.answer(fail, show_alert=True)
-        await refresh(context, tid, chat_id)
+        fresh = await refresh(context, tid, chat_id)
+        # The clicked card may be a stale duplicate (not the one stored in the DB),
+        # so publish() wouldn't touch it. Remove it explicitly.
+        clicked = q.message.message_id
+        if fresh and fresh["message_id"] != clicked:
+            await retire_card(
+                context.bot, chat_id, clicked,
+                f"↪️ تسک #{tid} منتقل شد به {STATUS_LABEL[fresh['status']]}",
+                msg_link(chat_id, fresh["message_id"]),
+            )
 
     is_owner = task["claimed_by_id"] == user.id
     is_creator = task["created_by_id"] == user.id
@@ -1501,7 +1547,7 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show(delete_kb(tid))
     elif action == "delyes":
         q_exec("DELETE FROM tasks WHERE id = ?", (tid,))
-        await safe_delete(context.bot, chat_id, task["message_id"])
+        await retire_card(context.bot, chat_id, task["message_id"], f"🗑 تسک #{tid} حذف شد.")
         await q.answer(f"🗑 تسک #{tid} حذف شد.")
     else:
         await q.answer()
