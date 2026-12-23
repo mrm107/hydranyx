@@ -109,7 +109,8 @@ PRIORITY_TAGS = {
 }
 DUE_TAGS = {"امروز": 0, "فردا": 1, "پسفردا": 2, "پس‌فردا": 2, "هفته": 7, "هفته_بعد": 7}
 
-MAX_TITLE, MAX_DESC, MAX_ITEM, MAX_NOTE = 200, 1500, 100, 300
+TG_TEXT, TG_CAPTION = 4096, 1024  # Telegram's own limits per message / per media caption
+MAX_TITLE, MAX_DESC, MAX_ITEM, MAX_NOTE = 200, TG_TEXT, 100, 300
 SEP = "━━━━━━━━━━━━━━"
 
 
@@ -573,6 +574,30 @@ def esc(value):
     return html.escape(str(value or ""), quote=False)
 
 
+def tg_len(text):
+    """Length the way Telegram counts it (UTF-16 units: most emoji count as 2)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def visible_len(markup):
+    """tg_len of an HTML message: tags don't count toward Telegram's limits."""
+    return tg_len(html.unescape(re.sub(r"<[^>]*>", "", markup)))
+
+
+def split_text(text, limit=TG_TEXT):
+    """Split text into parts that each fit in one Telegram message (at a line/word end if possible)."""
+    parts = []
+    while tg_len(text) > limit:
+        cut = limit
+        while tg_len(text[:cut]) > limit:
+            cut -= max(1, (tg_len(text[:cut]) - limit) // 2)
+        at = max(text.rfind("\n", cut // 2, cut), text.rfind(" ", cut // 2, cut))
+        cut = at if at > 0 else cut
+        parts.append(text[:cut])
+        text = text[cut:].lstrip()
+    return [p for p in parts + [text] if p.strip()]
+
+
 def display_name(user):
     return f"@{user.username}" if user.username else (user.full_name or str(user.id))
 
@@ -693,7 +718,7 @@ async def retire_card(bot, chat_id, message_id, note, link=None):
 
 # ================================================================== card ====
 
-def card_text(task, compact=False, desc_limit=400, max_items=8):
+def card_text(task, compact=False, desc_limit=None, max_items=None):
     """Card layout (one item per line, no clutter):
 
         Title
@@ -701,8 +726,13 @@ def card_text(task, compact=False, desc_limit=400, max_items=8):
         Checklist items
         Priority / Deadline / Status / Person
 
-    compact=True keeps the text under Telegram's 1024-char caption limit (media cards).
+    The text is kept under Telegram's limit: 1024 for media captions (compact=True), else 4096.
     """
+    if desc_limit is None:
+        desc_limit = TG_TEXT
+    if max_items is None:
+        max_items = 30
+    limit = TG_CAPTION if compact else TG_TEXT
     tid = task["id"]
     checklist = q_all("SELECT * FROM checklist WHERE task_id = ? ORDER BY id", (tid,))
     notes = q_all("SELECT * FROM notes WHERE task_id = ? ORDER BY id DESC", (tid,))
@@ -717,14 +747,14 @@ def card_text(task, compact=False, desc_limit=400, max_items=8):
     # --- description ------------------------------------------------------
     if task["description"]:
         desc = task["description"]
-        if compact and len(desc) > desc_limit:
+        if len(desc) > desc_limit:
             desc = desc[:desc_limit] + "…"
         if desc.strip("…"):
             lines += ["", esc(desc)]
 
     # --- checklist ----------------------------------------------------------
     if checklist:
-        shown = max_items if compact else 30
+        shown = max_items
         lines.append("")
         for item in checklist[:shown]:
             text = esc(item["text"])
@@ -771,12 +801,17 @@ def card_text(task, compact=False, desc_limit=400, max_items=8):
     lines += ["", f"<code>#{tid}</code> · {esc(task['created_by_name'])} · {fmt_jdt(task['created_at'])}"]
 
     text = "\n".join(lines)
-    if compact and len(text) > 1000:
-        # caption too long -> shorten the description first, then show fewer checklist items
+    excess = visible_len(text) - limit
+    if excess > 0:
+        # card too long -> at most 8 checklist items on media cards, then shorten the
+        # description, then show even fewer items
+        if compact and max_items > 8 and len(checklist) > 8:
+            return card_text(task, compact, desc_limit, 8)
         if task["description"] and desc_limit > 0:
-            return card_text(task, compact, max(0, desc_limit - (len(text) - 1000) - 10), max_items)
+            current = min(desc_limit, len(task["description"]))
+            return card_text(task, compact, max(0, current - excess - 1), max_items)
         if checklist and max_items > 0:
-            return card_text(task, compact, 0, max_items - 2)
+            return card_text(task, compact, 0, max(0, max_items - 2))
     return text
 
 
@@ -784,7 +819,8 @@ def kb(rows):
     return InlineKeyboardMarkup(rows)
 
 
-def main_kb(task):
+def main_kb(task, text=None):
+    """text = the rendered card, if the caller already has it (saves queries)."""
     t = task["id"]
     n_files = len(attachments_of(t)) - (1 if card_media(t) else 0)  # the card shows one itself
     files_row = [B(f"📎 پیوست‌های دیگر ({fa(n_files)})", callback_data=f"t:files:{t}")] if n_files > 0 else []
@@ -808,6 +844,10 @@ def main_kb(task):
         rows = [[B("♻️ بازیابی به ToDo", callback_data=f"t:restore:{t}")]]
     if files_row:
         rows.append(files_row)
+    if task["description"]:
+        text = text or card_text(task, compact=bool(card_media(t)))
+        if esc(task["description"]) not in text:  # shortened on the card
+            rows.append([B("📄 متن کامل", callback_data=f"t:full:{t}")])
     return kb(rows)
 
 
@@ -892,7 +932,7 @@ async def publish(context, task, markup=None, fallback_thread=None):
     media = card_media(task["id"])
     media_id = media["id"] if media else None
     text = card_text(task, compact=bool(media))
-    markup = markup or main_kb(task)
+    markup = markup or main_kb(task, text)
 
     # A text card can't become a media card by editing, so repost when that changes.
     same_kind = task["card_att"] == media_id
@@ -1047,14 +1087,53 @@ def parse_quick_add(chat_id, text):
             line = " ".join(leftover)
         desc_lines.append(line)
 
+    title = " ".join(title_words).strip()
+    if len(title) > MAX_TITLE:  # long first line: the rest continues in the description
+        cut = title.rfind(" ", MAX_TITLE // 2, MAX_TITLE + 1)
+        cut = cut if cut > 0 else MAX_TITLE
+        desc_lines.insert(0, title[cut:].strip())
+        title = title[:cut]
+
     return {
-        "title": " ".join(title_words).strip()[:MAX_TITLE],
+        "title": title,
         "description": "\n".join(desc_lines).strip()[:MAX_DESC] or None,
         "priority": meta["priority"],
         "due": meta["due"],
         "assignee": meta["assignee"],
         "checklist": checklist[:30],
     }
+
+
+def auto_title(kind, file_name):
+    """Title of a task made from a media message without caption."""
+    return (file_name or f"{MEDIA_KINDS[kind][0]} تسک با {MEDIA_KINDS[kind][1]}")[:MAX_TITLE]
+
+
+def add_album_caption(task, text):
+    """Caption found on a later album item (for files Telegram puts it on the last one).
+
+    If the task still has its automatic title, the caption becomes title/description/tags
+    exactly like a normal new task; otherwise it is appended to the description.
+    """
+    first = attachments_of(task["id"])[:1]
+    untitled = first and not task["description"] \
+        and task["title"] == auto_title(first[0]["kind"], first[0]["file_name"])
+    if not untitled:
+        old = task["description"]
+        q_exec("UPDATE tasks SET description = ? WHERE id = ?",
+               ((old + "\n" if old else "") + text[:MAX_DESC], task["id"]))
+        return
+    data = parse_quick_add(task["chat_id"], text)
+    q_exec("UPDATE tasks SET title = ?, description = ?, priority = ? WHERE id = ?",
+           (data["title"] or task["title"], data["description"], data["priority"], task["id"]))
+    if data["due"]:
+        q_exec("UPDATE tasks SET due_date = ? WHERE id = ?", (data["due"].isoformat(), task["id"]))
+    if data["assignee"]:
+        a = data["assignee"]
+        q_exec("UPDATE tasks SET claimed_by_id = ?, claimed_by_name = ? WHERE id = ? AND status = 'open'",
+               (a["user_id"], member_label(a), task["id"]))
+    for item in data["checklist"]:
+        q_exec("INSERT INTO checklist (task_id, text) VALUES (?, ?)", (task["id"], item))
 
 
 async def create_task(update: Update, context: ContextTypes.DEFAULT_TYPE, raw: str, media=None):
@@ -1072,7 +1151,7 @@ async def create_task(update: Update, context: ContextTypes.DEFAULT_TYPE, raw: s
             await message.reply_text("عنوان تسک خالیه.")
             return
         # media without caption: use file name or a generic title
-        data["title"] = (media[2] or f"{MEDIA_KINDS[media[0]][0]} تسک با {MEDIA_KINDS[media[0]][1]}")[:MAX_TITLE]
+        data["title"] = auto_title(media[0], media[2])
 
     a = data["assignee"]
     with db() as conn:
@@ -1291,10 +1370,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if task:
             add_attachment(task["id"], media, user)
             if text:
-                q_exec(
-                    "UPDATE tasks SET description = COALESCE(description || char(10), '') || ? WHERE id = ?",
-                    (text[:MAX_DESC], task["id"]),
-                )
+                add_album_caption(task, text)
             await safe_delete(context.bot, chat.id, message.message_id)
             await refresh(context, task["id"], chat.id)
         return
@@ -1353,6 +1429,20 @@ async def send_attachments(context, query, task):
             logger.warning("Could not send attachment %s: %s", f["id"], exc)
 
 
+async def send_full_text(context, query, task):
+    if not task["description"]:
+        await query.answer("این تسک توضیحات نداره.", show_alert=True)
+        return
+    await query.answer("📄 متن کامل زیر کارت فرستاده شد")
+    msg = query.message
+    for part in split_text(task["description"]):
+        await context.bot.send_message(
+            chat_id=task["chat_id"], text=part, reply_to_message_id=msg.message_id,
+            message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
+            disable_web_page_preview=True,
+        )
+
+
 # ================================================================ buttons ====
 
 async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1397,6 +1487,10 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ---- workflow ------------------------------------------------------
     if action == "files":
         await send_attachments(context, q, task)
+        return
+
+    if action == "full":
+        await send_full_text(context, q, task)
         return
 
     if action == "claim":
