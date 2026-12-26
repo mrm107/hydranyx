@@ -1,0 +1,4 @@
+python-telegram-bot[socks,job-queue,rate-limiter]>=21.0
+aiohttp>=3.9
+tzdata
+psycopg[binary]>=3.1

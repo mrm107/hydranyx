@@ -1,0 +1,4 @@
+# Added by MaMo Claude: same line endings (LF) on every computer and on the server, so sync sees no false changes.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf

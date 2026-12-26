@@ -1,0 +1,8 @@
+# Files and folders that are not synced with the server (same syntax as .gitignore).
+# Always skipped already: node_modules/ vendor/ dist/ .venv/ __pycache__/ build/ .gradle/ .cxx/ target/ .next/ .nuxt/ coverage/ *.apk *.aab .DS_Store Thumbs.db .cc/
+# To sync one of those anyway, add it with a leading "!", e.g. !build/
+
+*.log
+.idea/
+.vs/
+*.tmp

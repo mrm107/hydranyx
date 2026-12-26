@@ -1,0 +1,20 @@
+services:
+  taskbot-v2:
+    build: .
+    restart: unless-stopped
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN}
+      ADMIN_IDS: ${ADMIN_IDS:-}
+      PANEL_PASSWORD: ${PANEL_PASSWORD:-}
+      PROXY_URL: ${PROXY_URL:-}
+      DIGEST_TIME: ${DIGEST_TIME:-09:00}
+      EVENING_TIME: ${EVENING_TIME:-18:00}
+      DATABASE_URL: ${DATABASE_URL:-}
+    # Only this machine can open the panel; put a domain with HTTPS in front of it
+    ports:
+      - "127.0.0.1:${PANEL_PORT:-8080}:8080"
+    volumes:
+      - taskbot-v2-data:/data
+
+volumes:
+  taskbot-v2-data:

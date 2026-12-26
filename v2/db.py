@@ -1,0 +1,343 @@
+"""Storage for the v2 task bot: SQLite by default, PostgreSQL when DATABASE_URL is set.
+
+All tables are prefixed with v2_, so sharing a database with v1 is safe.
+"""
+
+import logging
+import os
+import re
+import sqlite3
+from datetime import datetime, time, timezone
+from pathlib import Path
+
+from util import LOCAL_TZ, now_iso, today
+
+logger = logging.getLogger("taskbot.db")
+
+DB_PATH = os.environ.get("TASK_BOT_DB") or str(Path(__file__).with_name("taskbot_v2.sqlite3"))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+USE_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+
+SCHEMA = """
+    CREATE TABLE IF NOT EXISTS v2_settings (
+        name TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS v2_users (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'member',
+        status TEXT NOT NULL DEFAULT 'pending'
+    );
+    CREATE TABLE IF NOT EXISTS v2_tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        description TEXT,
+        status TEXT NOT NULL DEFAULT 'todo',
+        priority INTEGER NOT NULL DEFAULT 3,
+        due_date TEXT,
+        creator_id INTEGER NOT NULL,
+        assignee_id INTEGER,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        completed_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS v2_checklist (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        done INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS v2_notes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS v2_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        file_id TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS v2_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        what TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS v2_cards (
+        task_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        chat_id INTEGER NOT NULL,
+        thread_id INTEGER,
+        message_id INTEGER NOT NULL,
+        PRIMARY KEY (task_id, kind)
+    );
+    CREATE TABLE IF NOT EXISTS v2_prompts (
+        user_id INTEGER PRIMARY KEY,
+        action TEXT NOT NULL,
+        task_id INTEGER,
+        message_id INTEGER
+    )
+"""
+
+
+def _pg_type(ddl):
+    # Telegram ids don't fit in 32-bit INTEGER -> BIGINT everywhere in Postgres
+    return ddl.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY").replace("INTEGER", "BIGINT")
+
+
+# ---- PostgreSQL ---------------------------------------------------------------
+
+_pg = None
+_ID_TABLES = {"v2_tasks", "v2_checklist", "v2_notes", "v2_files", "v2_events"}
+_INSERT_RE = re.compile(r"^\s*INSERT\s+(OR\s+IGNORE\s+)?INTO\s+(\w+)", re.IGNORECASE)
+_pg_cache = {}
+
+
+def _pg_sql(sql):
+    """Translate SQLite-flavoured SQL to psycopg/PostgreSQL. Returns (sql, has_returning_id)."""
+    if sql in _pg_cache:
+        return _pg_cache[sql]
+    out, i, quoted = [], 0, False
+    while i < len(sql):
+        ch = sql[i]
+        if ch == "'":
+            quoted = not quoted
+            out.append(ch)
+        elif quoted:
+            out.append("%%" if ch == "%" else ch)
+        elif ch == "%":
+            out.append("%%")
+        elif ch == "?":
+            out.append("%s")
+        elif (ch == ":" and i + 1 < len(sql) and (sql[i + 1].isalpha() or sql[i + 1] == "_")
+              and (i == 0 or sql[i - 1] != ":")):
+            j = i + 1
+            while j < len(sql) and (sql[j].isalnum() or sql[j] == "_"):
+                j += 1
+            out.append(f"%({sql[i + 1:j]})s")
+            i = j
+            continue
+        else:
+            out.append(ch)
+        i += 1
+    text = "".join(out).rstrip().rstrip(";")
+
+    returning = False
+    m = _INSERT_RE.match(text)
+    if m:
+        if m.group(1):  # INSERT OR IGNORE -> ON CONFLICT DO NOTHING
+            text = text[:m.start(1)] + text[m.end(1):] + " ON CONFLICT DO NOTHING"
+        if m.group(2).lower() in _ID_TABLES and "RETURNING" not in text.upper():
+            text += " RETURNING id"
+            returning = True
+    _pg_cache[sql] = (text, returning)
+    return text, returning
+
+
+class _Cursor:
+    def __init__(self, rows, rowcount, lastrowid):
+        self._rows, self.rowcount, self.lastrowid = rows, rowcount, lastrowid
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return self._rows
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+def _pg_connection(reset=False):
+    global _pg
+    import psycopg
+    from psycopg.rows import dict_row
+
+    if reset and _pg is not None:
+        try:
+            _pg.close()
+        except Exception:
+            pass
+        _pg = None
+    if _pg is None or _pg.closed:
+        _pg = psycopg.connect(DATABASE_URL, autocommit=True, row_factory=dict_row)
+    return _pg
+
+
+class PGConnection:
+    """sqlite3-like wrapper (autocommit) so the rest of the bot stays engine-agnostic."""
+
+    def execute(self, sql, params=()):
+        import psycopg
+
+        text, returning = _pg_sql(sql)
+        for attempt in range(2):
+            try:
+                with _pg_connection(reset=attempt > 0).cursor() as cur:
+                    # always pass params so "%%" escapes are interpreted consistently
+                    cur.execute(text, params if params else ())
+                    rows = cur.fetchall() if cur.description else []
+                    rowcount = cur.rowcount
+                break
+            except psycopg.OperationalError:  # dropped connection -> reconnect once
+                if attempt:
+                    raise
+        lastrowid = rows[0]["id"] if returning and rows else None
+        return _Cursor(rows, rowcount, lastrowid)
+
+    def executemany(self, sql, seq):
+        for params in seq:
+            self.execute(sql, params)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def db():
+    if USE_PG:
+        return PGConnection()
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db() as conn:
+        for statement in SCHEMA.split(";"):
+            conn.execute(_pg_type(statement) if USE_PG else statement)
+    logger.info("Database: %s", "PostgreSQL" if USE_PG else f"SQLite ({DB_PATH})")
+
+
+def q_one(sql, params=()):
+    with db() as conn:
+        return conn.execute(sql, params).fetchone()
+
+
+def q_all(sql, params=()):
+    with db() as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def q_exec(sql, params=()):
+    with db() as conn:
+        return conn.execute(sql, params).rowcount
+
+
+# ---- settings / conversation state ----------------------------------------------
+
+def get_setting(name):
+    row = q_one("SELECT value FROM v2_settings WHERE name = ?", (name,))
+    return int(row["value"]) if row else None
+
+
+def set_setting(name, value):
+    q_exec("""INSERT INTO v2_settings (name, value) VALUES (?, ?)
+              ON CONFLICT(name) DO UPDATE SET value = excluded.value""", (name, str(value)))
+
+
+def set_state(user_id, action, task_id=None, message_id=None):
+    """Wait for this user's next message; message_id is the bot message that asked for it."""
+    q_exec("""INSERT INTO v2_prompts (user_id, action, task_id, message_id) VALUES (?, ?, ?, ?)
+              ON CONFLICT(user_id) DO UPDATE SET action = excluded.action, task_id = excluded.task_id,
+                message_id = excluded.message_id""",
+           (user_id, action, task_id, message_id))
+
+
+def get_state(user_id):
+    return q_one("SELECT * FROM v2_prompts WHERE user_id = ?", (user_id,))
+
+
+def clear_state(user_id):
+    q_exec("DELETE FROM v2_prompts WHERE user_id = ?", (user_id,))
+
+
+# ---- users ------------------------------------------------------------------------
+
+def get_user(user_id):
+    return q_one("SELECT * FROM v2_users WHERE user_id = ?", (user_id,))
+
+
+def active_user(user_id):
+    return q_one("SELECT * FROM v2_users WHERE user_id = ? AND status = 'active'", (user_id,))
+
+
+def active_users():
+    return q_all("SELECT * FROM v2_users WHERE status = 'active' ORDER BY name, user_id")
+
+
+def admins():
+    return q_all("SELECT * FROM v2_users WHERE status = 'active' AND role = 'admin'")
+
+
+def user_by_username(username):
+    return q_one("SELECT * FROM v2_users WHERE status = 'active' AND lower(username) = ?",
+                 (username.lstrip("@").lower(),))
+
+
+def save_user(user_id, status, role="member", name=None, username=None):
+    """Create a user or change status/role; a known name is kept unless a new one is given."""
+    q_exec("""INSERT INTO v2_users (user_id, username, name, role, status) VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, status = excluded.status""",
+           (user_id, username, name or str(user_id), role, status))
+    if name:
+        q_exec("UPDATE v2_users SET name = ?, username = ? WHERE user_id = ?", (name, username, user_id))
+
+
+# ---- tasks --------------------------------------------------------------------------
+
+def get_task(task_id):
+    return q_one("SELECT * FROM v2_tasks WHERE id = ?", (task_id,))
+
+
+def get_card(task_id, kind):
+    return q_one("SELECT * FROM v2_cards WHERE task_id = ? AND kind = ?", (task_id, kind))
+
+
+def save_card(task_id, kind, chat_id, thread_id, message_id):
+    q_exec("""INSERT INTO v2_cards (task_id, kind, chat_id, thread_id, message_id) VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT(task_id, kind) DO UPDATE SET chat_id = excluded.chat_id,
+                thread_id = excluded.thread_id, message_id = excluded.message_id""",
+           (task_id, kind, chat_id, thread_id, message_id))
+
+
+def drop_card(task_id, kind):
+    q_exec("DELETE FROM v2_cards WHERE task_id = ? AND kind = ?", (task_id, kind))
+
+
+def add_event(task_id, user_id, what):
+    q_exec("INSERT INTO v2_events (task_id, user_id, what, created_at) VALUES (?, ?, ?, ?)",
+           (task_id, user_id, what, now_iso()))
+
+
+def day_start_iso():
+    """Local midnight as a UTC timestamp comparable with stored ones."""
+    return datetime.combine(today(), time(), tzinfo=LOCAL_TZ).astimezone(timezone.utc).isoformat()
+
+
+COUNTS = """
+    COALESCE(SUM(CASE WHEN status = 'todo' THEN 1 ELSE 0 END), 0) AS todo,
+    COALESCE(SUM(CASE WHEN status = 'doing' THEN 1 ELSE 0 END), 0) AS doing,
+    COALESCE(SUM(CASE WHEN status IN ('todo','doing') AND due_date < :today THEN 1 ELSE 0 END), 0) AS overdue,
+    COALESCE(SUM(CASE WHEN status IN ('todo','doing') AND due_date = :today THEN 1 ELSE 0 END), 0) AS due_today,
+    COALESCE(SUM(CASE WHEN status = 'done' AND completed_at >= :midnight THEN 1 ELSE 0 END), 0) AS done_today,
+    COALESCE(SUM(CASE WHEN (status = 'done' AND completed_at >= :midnight) OR status = 'doing'
+                        OR (status = 'todo' AND due_date <= :today) THEN 1 ELSE 0 END), 0) AS today_total
+"""
+
+
+def counts(user_id=None):
+    """Task counters of one person, or of the whole team."""
+    params = {"today": today().isoformat(), "midnight": day_start_iso()}
+    where = ""
+    if user_id is not None:
+        where, params["uid"] = "WHERE assignee_id = :uid", user_id
+    return q_one(f"SELECT {COUNTS} FROM v2_tasks {where}", params)
