@@ -249,6 +249,27 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(db.get_card(tid, "team"))
         self.assertIn("🗑", self.card(task, "log")["text"])
 
+    async def test_ways_to_mention_assignees(self):
+        await self.setup_groups()
+        for text, title, desc in (("T\n@ali @sara", "T", None), ("T\n@ali و @sara", "T", None),
+                                  ("T\n@ali، @Sara.", "T", None), ("T @ali و #sara", "T", None),
+                                  ("T\nبا @ali و @sara چک شه", "T", "با @ali و @sara چک شه")):
+            task = await self.make(text)
+            self.assertEqual(db.assignee_ids(task["id"]), {2, 3}, text)
+            self.assertEqual((task["title"], task["description"]), (title, desc))
+        self.assertFalse(any("نشناختم" in t for t in self.tg.texts(1)))
+        await self.make("Unknown\n@nobody mail a@b.com")
+        self.assertIn("مسئول نشدن: @nobody\n", self.tg.texts(1)[-1])
+        # people without a username: only the entity tells who it is (offsets count UTF-16 units)
+        db.set_name(3, "سارا محمدی")
+        who = {"id": 3, "is_bot": False, "first_name": "S"}
+        for text, offset in (("🎉 T\nSS", 5), ("🎉 T\nSS check", 5)):
+            await self.say(1, text, TEAM, db.get_setting("topic_create"),
+                           entities=[{"type": "text_mention", "offset": offset, "length": 2, "user": who}])
+            task = db.q_one("SELECT * FROM v2_tasks ORDER BY id DESC LIMIT 1")
+            self.assertEqual((task["title"], db.assignee_ids(task["id"])), ("🎉 T", {3}))
+        self.assertEqual(task["description"], "#سارا_محمدی check")
+
     async def test_several_assignees(self):
         await self.setup_groups()
         task = await self.make("Both @ali #Sara")

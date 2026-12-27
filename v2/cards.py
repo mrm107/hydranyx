@@ -422,17 +422,28 @@ CHECK_RE = re.compile(r"^\s*(?:[-*•]|\[\s?\])\s+(.+)$")
 DATE_RE = re.compile(r"[\d۰-۹]{1,4}[/\-][\d۰-۹]{1,2}([/\-][\d۰-۹]{1,2})?|\+[\d۰-۹]{1,3}")
 
 
+MENTION_RE = re.compile(r"(?<![\w@/.])@(\w+)")
+BETWEEN_TAGS_RE = re.compile(r"([@#][\w\u200c]+)(?:\s*[،,]\s*|\s+و\s+)(?=[@#])")
+
+
+def unknown_mentions(text):
+    """@usernames in a text that belong to no active user."""
+    return [f"@{name}" for name in dict.fromkeys(MENTION_RE.findall(text)) if not db.user_by_username(name)]
+
+
 def parse_quick_add(text):
     """First line = title, "- item" lines = checklist, other lines = description.
 
     #priority, #due, dates, @user and #name are picked up from the first line and from
     later lines that consist only of such tags. A #priority or #due inside a sentence of the
-    description counts too (the sentence stays as it is); a #name there is only a mention.
+    description counts too (the sentence stays as it is), and so does @user; a #name there is
+    only a mention. Tags may be separated by "و" or a comma.
     """
     data = {"priority": 3, "due_date": None, "assignee_ids": []}
     in_text = []
 
     def take(word):
+        word = word.rstrip("،,؛:.") if word.startswith(("#", "@")) else word
         bare = word.lstrip("#").lower()
         if word.startswith("#") and bare in PRIORITY_TAGS:
             data["priority"] = PRIORITY_TAGS[bare]
@@ -449,11 +460,11 @@ def parse_quick_add(text):
         return True
 
     first, *others = text.strip().splitlines() or [""]
-    title = " ".join(w for w in first.split() if not take(w))
+    title = " ".join(w for w in BETWEEN_TAGS_RE.sub(r"\1 ", first).split() if not take(w))
     checklist, desc = [], []
     for line in others:
         item = CHECK_RE.match(line)
-        words = line.split()
+        words = BETWEEN_TAGS_RE.sub(r"\1 ", line).split()
         if item:
             checklist.append(item.group(1).strip()[:MAX_ITEM])
         elif words and all(w.startswith(("#", "@")) or DATE_RE.fullmatch(w) for w in words):
@@ -463,6 +474,8 @@ def parse_quick_add(text):
         else:
             desc.append(line)
             in_text += [tag.lower() for tag in HASHTAG_RE.findall(line)]
+            found = [db.user_by_username(name) for name in MENTION_RE.findall(line)]
+            data["assignee_ids"] += [u["user_id"] for u in found if u]
     explicit = dict(data)
     for tag in in_text:  # tags outside a sentence win
         if tag in PRIORITY_TAGS and explicit["priority"] == 3:

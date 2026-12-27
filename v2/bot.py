@@ -257,7 +257,28 @@ async def notify_assignees(context, task_id, user_ids, actor_id):
 
 # ============================================================ task actions ====
 
-async def create_task(context, user, text, media=None, **overrides):
+def task_text(message):
+    """(text, ids of people mentioned by name) of a message that describes a task.
+
+    People without a @username are mentioned by their name, and only the entity says who it is.
+    Such a mention becomes #name, so it works like one that was typed.
+    """
+    raw = (message.text or message.caption or "").encode("utf-16-le")  # entity offsets count UTF-16 units
+    ids = []
+    for entity in sorted(message.entities or message.caption_entities, key=lambda x: -x.offset):
+        user = db.active_user(entity.user.id) if entity.type == "text_mention" else None
+        if not user:
+            continue
+        ids.append(user["user_id"])
+        tag = "#" + "_".join(user["name"].split())
+        same = db.user_by_name(user["name"])
+        if same and same["user_id"] == user["user_id"] and cards.HASHTAG_RE.fullmatch(tag):
+            start, end = entity.offset * 2, (entity.offset + entity.length) * 2
+            raw = raw[:start] + tag.encode("utf-16-le") + raw[end:]
+    return raw.decode("utf-16-le").strip(), ids
+
+
+async def create_task(context, user, text, media=None, mentioned=(), **overrides):
     data = cards.parse_quick_add(text) if text.strip() else {
         "title": "", "description": None, "priority": 3, "due_date": None, "assignee_ids": [], "checklist": []}
     data.update(overrides)
@@ -272,12 +293,17 @@ async def create_task(context, user, text, media=None, **overrides):
         ).lastrowid
         conn.executemany("INSERT INTO v2_checklist (task_id, text) VALUES (?, ?)",
                          [(task_id, item) for item in data["checklist"]])
-    for uid in data["assignee_ids"]:
+    for uid in (*data["assignee_ids"], *mentioned):
         db.assign(task_id, uid)
     if media:
         add_file(task_id, media)
     db.add_event(task_id, user["user_id"], "تسک رو ساخت")
     await notify_assignees(context, task_id, db.assignee_ids(task_id), user["user_id"])
+    unknown = cards.unknown_mentions(text)
+    if unknown and user["user_id"]:
+        await dm(context.bot, user["user_id"],
+                 f"⚠️ توی تسک «{esc(title)}» این‌ها رو نشناختم و مسئول نشدن: {esc(' '.join(unknown[:10]))}\n"
+                 "باید توی پنل کاربر فعال باشن و یک بار به بات پیام داده باشن.")
     schedule_sync(context, task_id)
     return task_id
 
@@ -590,7 +616,8 @@ async def apply_state(update, context, user, state):
         await finish(user_view(db.get_user(tid)) if not problem else users_view())
         return
     if action == "new":
-        new_id = await create_task(context, user, text, media)
+        text, mentioned = task_text(message)
+        new_id = await create_task(context, user, text, media, mentioned)
         if not new_id:
             await finish(prompt_view("new", error="عنوان تسک خالیه."))
             return
@@ -688,7 +715,8 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             task_id = card["task_id"]
             add_note(task_id, user, text, media)
         else:
-            task_id = await create_task(context, user, text, media)
+            text, mentioned = task_text(message)
+            task_id = await create_task(context, user, text, media, mentioned)
             if task_id is None:
                 await message.reply_text("عنوان تسک خالیه.")
                 return
@@ -940,7 +968,8 @@ async def board_command(update, context, user):
 @members_only()
 async def new_command(update, context, user):
     message, chat = update.effective_message, update.effective_chat
-    parts = (message.text or "").split(maxsplit=1)
+    text, mentioned = task_text(message)
+    parts = text.split(maxsplit=1)
     private = chat.type == ChatType.PRIVATE
     if not private and chat.id != db.get_setting("team_chat"):
         return
@@ -953,7 +982,7 @@ async def new_command(update, context, user):
         else:
             await message.reply_text("بنویس: /new عنوان تسک")
         return
-    task_id = await create_task(context, user, parts[1])
+    task_id = await create_task(context, user, parts[1], mentioned=mentioned)
     if not task_id:
         await message.reply_text("عنوان تسک خالیه.")
     elif private:
@@ -1080,8 +1109,8 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     media = None
     if action == "make":  # "yes, make it a task" under a plain message
         source = q.message.reply_to_message
-        task_id = source and await create_task(context, user, (source.text or source.caption or "").strip(),
-                                               extract_media(source))
+        text, mentioned = task_text(source) if source else ("", [])
+        task_id = source and await create_task(context, user, text, extract_media(source), mentioned)
         if task_id:
             text, markup, media = cards.wizard_view(db.get_task(task_id), user)
         else:
