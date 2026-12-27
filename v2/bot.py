@@ -4,7 +4,7 @@ Hydranyx Team Task Manager v2 — one bot, two groups, private chats.
     📝 Create Task → 📋 Todo → 🔄 Doing → ✅ Done
 
     • Private chat   each defined user sees and manages their own tasks, and gets reminders.
-    • Team group     four topics; everybody sees all cards, only the assignee or a bot admin acts.
+    • Team group     four topics; everybody sees all cards, only the assignees or a bot admin act.
     • Archive group  one closed topic listing every task; cards are edited, never removed.
 """
 
@@ -14,8 +14,12 @@ import os
 import sys
 from collections import defaultdict
 from datetime import time as dtime, timedelta
+from functools import partial
 
-from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, Update
+from telegram import (
+    BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, InputMediaAnimation, InputMediaAudio,
+    InputMediaDocument, InputMediaPhoto, InputMediaVideo, Update,
+)
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
@@ -51,6 +55,9 @@ LOG_TOPICS = {"log": ("📌 تسک", 0x6FB9F0)}
 HTML = {"parse_mode": ParseMode.HTML, "disable_web_page_preview": True}
 SENDERS = {"photo": "send_photo", "video": "send_video", "animation": "send_animation", "document": "send_document",
            "audio": "send_audio", "voice": "send_voice", "video_note": "send_video_note"}
+# kinds an existing message can be turned into
+EDITABLE = {"photo": InputMediaPhoto, "video": InputMediaVideo, "animation": InputMediaAnimation,
+            "document": InputMediaDocument, "audio": InputMediaAudio}
 
 HELP = f"""🤖 <b>تسک منیجر تیم</b>
 {cards.SEP}
@@ -59,12 +66,14 @@ HELP = f"""🤖 <b>تسک منیجر تیم</b>
 <code>طراحی صفحه لاگین #فوری @ali #فردا</code>
 • اولویت: #فوری #بالا #متوسط #کم
 • مهلت: #امروز #فردا #هفته یا ۱۴۰۵/۱۰/۲۵ یا +۳
-• مسئول: @username
+• مسئول: @username یا #اسم (فاصله = _ مثل #علی_رضایی)؛ چند نفر هم میشه
 • خط اول عنوان، خط‌های بعدی توضیحات، خط‌هایی که با - شروع بشن چک‌لیست
-• عکس و فایل با کپشن هم قبوله
+• توی توضیحات هم #اسم لینک اون نفر میشه و #فوری یا #فردا حساب میشن
+• عکس و فایل با کپشن هم قبوله؛ عکس‌ها توی خود کارت نشون داده میشن
 
 <b>🔁 روند</b>: 📋 Todo ← 🔄 Doing ← ✅ Done
 هر کس فقط تسک خودش رو مدیریت می‌کنه؛ ادمین‌ها همه رو.
+حذف: دکمه 🗑 روی کارت توی pv، برای سازنده تسک و ادمین‌ها
 ریپلای روی کارت در گروه تیم = یادداشت یا فایل
 
 <b>📊 دستورات</b>
@@ -88,16 +97,62 @@ def missing(exc):
     return "message to edit not found" in str(exc).lower() or "message_id_invalid" in str(exc).lower()
 
 
-async def edit_card(bot, chat_id, message_id, text, markup):
-    """Edit a card; False means the message no longer exists."""
+async def send_card(bot, chat_id, text, markup=None, media=None, **kwargs):
+    """Send a message; with media (a v2_files row) the text becomes its caption."""
+    if not media:
+        return await bot.send_message(chat_id, text, reply_markup=markup, **HTML, **kwargs)
+    return await getattr(bot, SENDERS[media["kind"]])(
+        chat_id, media["file_id"], caption=text, parse_mode=ParseMode.HTML, reply_markup=markup, **kwargs)
+
+
+async def edit_card(bot, chat_id, message_id, text, markup, media=None, menu=False, **send_args):
+    """Edit a message into this view. Returns the id of the message that shows it, None if it no longer exists.
+
+    A message with a photo or file can't become plain text again: normally only its caption changes;
+    with menu=True it is replaced by a new text message. send_args are for such a replacement.
+    """
     try:
-        await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, reply_markup=markup, **HTML)
+        if media and media["kind"] in EDITABLE:
+            await bot.edit_message_media(
+                EDITABLE[media["kind"]](media["file_id"], caption=text, parse_mode=ParseMode.HTML),
+                chat_id=chat_id, message_id=message_id, reply_markup=markup)
+        elif media:
+            await edit_caption(bot, chat_id, message_id, text, markup)
+        else:
+            await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, reply_markup=markup, **HTML)
+        return message_id
     except BadRequest as exc:
         if missing(exc):
-            return False
+            return None
+        if "not modified" in str(exc).lower():
+            return message_id
+        if not media:
+            if "no text in the message" not in str(exc).lower():
+                raise
+            if not menu:
+                return await edit_card_caption(bot, chat_id, message_id, text, markup)
+        else:
+            logger.info("Replacing message %s in %s: %s", message_id, chat_id, exc)
+    sent = await send_card(bot, chat_id, text, markup, media, **send_args)
+    db.move_message(chat_id, message_id, sent.message_id)
+    await remove_card(bot, chat_id, message_id, "⬇️")
+    return sent.message_id
+
+
+async def edit_caption(bot, chat_id, message_id, text, markup):
+    await bot.edit_message_caption(chat_id=chat_id, message_id=message_id, caption=text,
+                                   parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+async def edit_card_caption(bot, chat_id, message_id, text, markup):
+    try:
+        await edit_caption(bot, chat_id, message_id, text, markup)
+    except BadRequest as exc:
+        if missing(exc):
+            return None
         if "not modified" not in str(exc).lower():
             raise
-    return True
+    return message_id
 
 
 async def remove_card(bot, chat_id, message_id, note):
@@ -109,14 +164,14 @@ async def remove_card(bot, chat_id, message_id, note):
             await edit_card(bot, chat_id, message_id, note, None)
 
 
-async def sync_group_card(bot, task, kind, chat_id, thread_id, text, markup):
+async def sync_group_card(bot, task, kind, chat_id, thread_id, view):
+    where = {"message_thread_id": thread_id, "disable_notification": kind == "log"}
     card = db.get_card(task["id"], kind)
     if card and card["chat_id"] == chat_id and card["thread_id"] == thread_id:
-        if await edit_card(bot, chat_id, card["message_id"], text, markup):
+        if await edit_card(bot, chat_id, card["message_id"], *view, **where):
             return
         card = None  # someone deleted it -> post it again
-    sent = await bot.send_message(chat_id, text, message_thread_id=thread_id, reply_markup=markup,
-                                  disable_notification=kind == "log", **HTML)
+    sent = await send_card(bot, chat_id, *view, **where)
     db.save_card(task["id"], kind, chat_id, thread_id, sent.message_id)
     if card and card["chat_id"] == chat_id and kind == "team":
         await remove_card(bot, chat_id, card["message_id"],
@@ -132,7 +187,7 @@ async def sync_task(bot, task_id, skip=None):
             chat_id = db.get_setting("log_chat")
             if chat_id:
                 await sync_group_card(bot, task, "log", chat_id, db.get_setting("topic_log"),
-                                      cards.card_text(task), None)
+                                      cards.card_view(task, None))
 
         async def team():
             chat_id = db.get_setting("team_chat")
@@ -145,26 +200,27 @@ async def sync_task(bot, task_id, skip=None):
                     db.drop_card(task_id, "team")
                 return
             await sync_group_card(bot, task, "team", chat_id, db.get_setting(f"topic_{task['status']}"),
-                                  cards.card_text(task), cards.team_kb(task, bot.username))
+                                  cards.card_view(task, cards.team_kb(task, bot.username)))
 
-        async def private():
-            card = db.get_card(task_id, "dm")
-            if not card or card["message_id"] == skip:
+        async def private(card):
+            if card["message_id"] == skip:
                 return
             user = db.active_user(card["chat_id"])
-            if not user or task["assignee_id"] != card["chat_id"]:
-                db.drop_card(task_id, "dm")
+            if not user or user["user_id"] not in db.assignee_ids(task_id):
+                db.drop_card(task_id, card["kind"])
                 await edit_card(bot, card["chat_id"], card["message_id"],
                                 f"↪️ تسک #{task_id} دیگه به تو سپرده نیست.", None)
             else:
-                await edit_card(bot, card["chat_id"], card["message_id"], cards.card_text(task),
-                                cards.private_kb(task, user))
+                await edit_card(bot, card["chat_id"], card["message_id"],
+                                *cards.card_view(task, cards.private_kb(task, user)))
 
-        for step in (archive, team, private):  # one failing chat must not block the others
+        steps = [("archive", archive), ("team", team)]
+        steps += [(card["kind"], partial(private, card)) for card in db.private_cards(task_id)]
+        for name, step in steps:  # one failing chat must not block the others
             try:
                 await step()
             except TelegramError as exc:
-                logger.warning("Sync of task %s (%s) failed: %s", task_id, step.__name__, exc)
+                logger.warning("Sync of task %s (%s) failed: %s", task_id, name, exc)
 
 
 def schedule_sync(context, task_id, skip=None):
@@ -172,67 +228,72 @@ def schedule_sync(context, task_id, skip=None):
     context.application.create_task(sync_task(context.bot, task_id, skip))
 
 
-async def dm(bot, user_id, text, markup=None):
+async def dm(bot, user_id, text, markup=None, media=None):
     try:
-        return await bot.send_message(user_id, text, reply_markup=markup, **HTML)
+        return await send_card(bot, user_id, text, markup, media)
     except TelegramError as exc:  # never started the bot, or blocked it
         logger.info("Cannot message user %s: %s", user_id, exc)
 
 
-async def notify_assignee(context, task_id, actor_id):
+async def notify_assignees(context, task_id, user_ids, actor_id):
+    """Send the card to people who were just made responsible for a task."""
     task = db.get_task(task_id)
-    uid = task["assignee_id"]
-    user = db.active_user(uid) if uid and uid != actor_id else None
-    if not user:
-        return
-    await dm(context.bot, uid, f"🔔 {cards.person(actor_id, link=False)} این تسک رو به تو سپرد:")
-    sent = await dm(context.bot, uid, cards.card_text(task), cards.private_kb(task, user))
-    old = db.get_card(task_id, "dm")
-    if sent:
-        db.save_card(task_id, "dm", uid, None, sent.message_id)
-    if old and sent:
-        try:
-            await edit_card(context.bot, old["chat_id"], old["message_id"], f"↪️ تسک #{task_id} جابه‌جا شد.", None)
-        except TelegramError as exc:
-            logger.info("Old private card of task %s: %s", task_id, exc)
+    for uid in user_ids:
+        user = db.active_user(uid) if uid != actor_id else None
+        if not user:
+            continue
+        await dm(context.bot, uid, f"🔔 {cards.person(actor_id, link=False)} این تسک رو به تو سپرد:")
+        sent = await dm(context.bot, uid, *cards.card_view(task, cards.private_kb(task, user)))
+        if not sent:
+            continue
+        old = db.get_card(task_id, f"dm:{uid}")
+        db.save_card(task_id, f"dm:{uid}", uid, None, sent.message_id)
+        if old:
+            try:
+                await edit_card(context.bot, uid, old["message_id"], f"↪️ تسک #{task_id} جابه‌جا شد.", None)
+            except TelegramError as exc:
+                logger.info("Old private card of task %s: %s", task_id, exc)
 
 
 # ============================================================ task actions ====
 
 async def create_task(context, user, text, media=None, **overrides):
     data = cards.parse_quick_add(text) if text.strip() else {
-        "title": "", "description": None, "priority": 3, "due_date": None, "assignee_id": None, "checklist": []}
+        "title": "", "description": None, "priority": 3, "due_date": None, "assignee_ids": [], "checklist": []}
     data.update(overrides)
     title = data["title"] or (media and "📎 تسک با پیوست")
     if not title:
         return None
     with db.db() as conn:
         task_id = conn.execute(
-            """INSERT INTO v2_tasks (title, description, priority, due_date, creator_id, assignee_id, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (title, data["description"], data["priority"], data["due_date"], user["user_id"], data["assignee_id"],
-             now_iso()),
+            """INSERT INTO v2_tasks (title, description, priority, due_date, creator_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (title, data["description"], data["priority"], data["due_date"], user["user_id"], now_iso()),
         ).lastrowid
         conn.executemany("INSERT INTO v2_checklist (task_id, text) VALUES (?, ?)",
                          [(task_id, item) for item in data["checklist"]])
+    for uid in data["assignee_ids"]:
+        db.assign(task_id, uid)
     if media:
         add_file(task_id, media)
     db.add_event(task_id, user["user_id"], "تسک رو ساخت")
-    await notify_assignee(context, task_id, user["user_id"])
+    await notify_assignees(context, task_id, db.assignee_ids(task_id), user["user_id"])
     schedule_sync(context, task_id)
     return task_id
 
 
 def add_file(task_id, media):
-    db.q_exec("INSERT INTO v2_files (task_id, kind, file_id) VALUES (?, ?, ?)", (task_id, *media))
+    db.q_exec("INSERT INTO v2_files (task_id, kind, file_id, file_name) VALUES (?, ?, ?, ?)", (task_id, *media))
 
 
 def extract_media(message):
+    """(kind, file id, file name) of a message, or None."""
     if message.photo:
-        return "photo", message.photo[-1].file_id
+        return "photo", message.photo[-1].file_id, None
     for kind in ("animation", "video", "document", "audio", "voice", "video_note"):  # animation before document
-        if getattr(message, kind):
-            return kind, getattr(message, kind).file_id
+        media = getattr(message, kind)
+        if media:
+            return kind, media.file_id, getattr(media, "file_name", None)
     return None
 
 
@@ -264,7 +325,7 @@ def remember_album(context, message, task_id):
 
 # (statuses it is allowed from, SQL, message, history entry)
 TRANSITIONS = {
-    "start": ("'todo'", "status = 'doing', started_at = :now, assignee_id = COALESCE(assignee_id, :uid)",
+    "start": ("'todo'", "status = 'doing', started_at = :now",
               "💪 رفت توی Doing. موفق باشی!", "شروع کرد"),
     "done": ("'todo','doing'", "status = 'done', completed_at = :now", "🎉 انجام شد!", "انجام داد ✅"),
     "back": ("'doing'", "status = 'todo', started_at = NULL", "↩️ برگشت به Todo", "برگردوند به Todo"),
@@ -276,7 +337,7 @@ PROMPTS = {
     "desc": "📝 توضیحات رو بفرست. (برای پاک کردن: -)",
     "chkadd": "☑️ آیتم‌ها رو بفرست، هر خط یکی.",
     "duetext": "📅 مهلت رو بفرست. مثال: ۱۴۰۵/۱۰/۲۵ یا ۱۰/۲۵ یا +۵ یا فردا",
-    "note": "💬 یادداشت یا فایل رو بفرست.",
+    "note": "💬 یادداشت، عکس یا فایل رو بفرست.",
 }
 NEW_PROMPT = ("➕ <b>تسک جدید</b>\nعنوانش رو بنویس و بفرست (عکس و فایل هم میشه).\n"
               "مسئول و مهلت رو بعدش با دکمه می‌پرسم.\n\n"
@@ -292,19 +353,23 @@ def prompt_view(action, task=None, error=""):
             cards.kb([[cards.b("✖️ انصراف", "open", task["id"])]]))
 
 
-OPEN_TO_ALL = ("open", "files", "full", "note")
+OPEN_TO_ALL = ("open", "files", "full", "note", "img")
 ASSIGNING = ("asg", "setasg", "wasg")
 
 
 async def transition(bot, task, action, uid):
     """Move a task to another stage. False if its state changed in the meantime."""
     allowed_from, assignments, _, event = TRANSITIONS[action]
-    guard = " AND assignee_id IS NOT NULL" if action == "done" or not uid else ""
-    if action == "start" and task["assignee_id"] is None and uid:
-        guard = " AND assignee_id IS NULL"  # two people pressing at once: first one wins
+    taken = "id IN (SELECT task_id FROM v2_assignees)"
+    guard = f" AND {taken}" if action == "done" or not uid else ""
+    volunteer = action == "start" and uid and not db.assignee_ids(task["id"])
+    if volunteer:
+        guard = f" AND NOT {taken}"  # two people pressing at once: first one wins
     if not db.q_exec(f"UPDATE v2_tasks SET {assignments} WHERE id = :id AND status IN ({allowed_from}){guard}",
-                     {"id": task["id"], "now": now_iso(), "uid": uid}):
+                     {"id": task["id"], "now": now_iso()}):
         return False
+    if volunteer:
+        db.assign(task["id"], uid)
     db.add_event(task["id"], uid, event)
     if action == "done" and task["creator_id"] != uid and db.active_user(task["creator_id"]):
         await dm(bot, task["creator_id"],
@@ -326,34 +391,52 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # ---- permissions: one place for every button ----
-    if action in OPEN_TO_ALL or (action == "start" and task["assignee_id"] is None):
+    if action in OPEN_TO_ALL or (action == "start" and not db.assignee_ids(tid)):
         allowed = True
     elif action in ASSIGNING:
         allowed = cards.can_assign(task, user)
     elif action in ("del", "delyes"):
-        allowed = cards.is_admin(user)
+        allowed = cards.can_delete(task, user)
     else:
         allowed = cards.can_manage(task, user)
         if action == "wdue":  # last question to the creator, who may have just assigned it to somebody else
             allowed = allowed or (task["creator_id"] == user["user_id"] and task["due_date"] is None)
+    if not allowed and action in ("del", "delyes"):
+        await q.answer("⛔️ فقط سازنده تسک یا ادمین می‌تونه حذفش کنه.", show_alert=True)
+        return
     if not allowed:
-        owner = db.get_user(task["assignee_id"]) if task["assignee_id"] else None
-        await q.answer(f"⛔️ این تسک مال {owner['name']} هست؛ فقط خودش یا ادمین می‌تونه." if owner
+        owners = " و ".join(u["name"][:30] for u in db.assignees(tid)[:3])
+        await q.answer(f"⛔️ این تسک مال {owners} هست؛ فقط خودش یا ادمین می‌تونه." if owners
                        else "⛔️ اجازه این کار رو نداری.", show_alert=True)
         return
     if task["status"] == "done" and action not in OPEN_TO_ALL + ("reopen", "done", "start", "back", "edit", "del", "delyes"):
         await q.answer("این تسک انجام شده؛ اول بازگشاییش کن.", show_alert=True)
         return
 
-    async def redraw(text, markup):
-        if not await edit_card(context.bot, q.message.chat_id, q.message.message_id, text, markup):
-            await context.bot.send_message(q.message.chat_id, text, reply_markup=markup, **HTML)
+    async def redraw(*view):
+        shown = await edit_card(context.bot, q.message.chat_id, q.message.message_id, *view)
+        return shown or (await send_card(context.bot, q.message.chat_id, *view)).message_id
 
-    async def assign(target):
-        if target["user_id"] != task["assignee_id"]:
-            db.q_exec("UPDATE v2_tasks SET assignee_id = ? WHERE id = ?", (target["user_id"], tid))
+    async def toggle_assignee():
+        """Add the chosen person, or remove them if already chosen. False if nothing changed."""
+        uid, chosen = int(arg), db.assignee_ids(tid)
+        target = db.get_user(uid) if uid in chosen else db.active_user(uid)
+        if not target:
+            await q.answer("این کاربر دیگه فعال نیست.", show_alert=True)
+            return False
+        if uid not in chosen:
+            await q.answer(f"✅ {target['name']} اضافه شد"[:200])
+            db.assign(tid, uid)
             db.add_event(tid, user["user_id"], f"سپرد به {target['name']}")
-            await notify_assignee(context, tid, user["user_id"])
+            await notify_assignees(context, tid, [uid], user["user_id"])
+        elif len(chosen) == 1:
+            await q.answer("حداقل یه مسئول لازمه؛ اول نفر جدید رو اضافه کن، بعد این رو بردار.", show_alert=True)
+            return False
+        else:
+            await q.answer(f"➖ {target['name']} برداشته شد"[:200])
+            db.unassign(tid, uid)
+            db.add_event(tid, user["user_id"], f"از مسئول‌ها برداشت: {target['name']}")
+        return True
 
     async def show_markup(markup):
         await q.answer()
@@ -365,11 +448,18 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async def show(markup_fn=None):
         """Redraw the clicked private card, then bring the other copies up to date."""
-        fresh = db.get_task(tid)
+        fresh, shown = db.get_task(tid), None
         if private:
-            await edit_card(context.bot, q.message.chat_id, q.message.message_id, cards.card_text(fresh),
-                            markup_fn(fresh) if markup_fn else cards.private_kb(fresh, user))
-        schedule_sync(context, tid, skip=q.message.message_id if private else None)
+            markup = markup_fn(fresh) if markup_fn else cards.private_kb(fresh, user)
+            shown = await redraw(*cards.card_view(fresh, markup))
+        schedule_sync(context, tid, skip=shown)
+
+    async def show_page(index):
+        """The card as it is, with its index-th image."""
+        markup = (cards.private_kb(task, user, index) if private
+                  else cards.team_kb(task, context.bot.username, index))
+        await edit_card(context.bot, q.message.chat_id, q.message.message_id, *cards.card_view(task, markup, index),
+                        message_thread_id=None if private else q.message.message_thread_id)
 
     # ---- workflow ----
     if action in TRANSITIONS:
@@ -382,24 +472,24 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         if private:
             db.clear_state(user["user_id"])  # also the "cancel" button of a prompt
-            await edit_card(context.bot, q.message.chat_id, q.message.message_id, cards.card_text(task),
-                            cards.private_kb(task, user))
-        else:
-            await show_markup(cards.team_kb(task, context.bot.username))
+        await show_page(0)
+    elif action == "img" and arg.isdigit():
+        await q.answer()
+        await show_page(int(arg))
 
     # ---- questions right after creating a task ----
     elif action == "wasg" and private:
         if arg == "none":
             await q.answer()
-            await redraw(cards.card_text(task), cards.private_kb(task, user))
+            await redraw(*cards.card_view(task, cards.private_kb(task, user)))
             return
-        target = db.active_user(int(arg))
-        if not target:
-            await q.answer("این کاربر دیگه فعال نیست.", show_alert=True)
+        if arg == "next":
+            await q.answer()
+            await redraw(*cards.wizard_view(task, user))
             return
-        await q.answer(f"👤 {target['name']}"[:200])
-        await assign(target)
-        await redraw(*cards.wizard_view(db.get_task(tid), user))
+        if not await toggle_assignee():
+            return
+        await redraw(*cards.wizard_view(db.get_task(tid), user, assigning=True))
         schedule_sync(context, tid, skip=q.message.message_id)
     elif action == "wdue" and private:
         await q.answer("✅ تسک آماده‌ست")
@@ -429,13 +519,9 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "asg":
         await show_markup(cards.assign_kb(task, user["user_id"] if private else None))
     elif action == "setasg":
-        target = db.active_user(int(arg))
-        if not target:
-            await q.answer("این کاربر دیگه فعال نیست.", show_alert=True)
-            return
-        await q.answer(f"👤 مسئول: {target['name']}"[:200])
-        await assign(target)
-        await show()
+        if await toggle_assignee():  # the list stays open to choose more people
+            await show(lambda fresh: cards.assign_kb(fresh, user["user_id"]) if cards.can_assign(fresh, user)
+                       else cards.private_kb(fresh, user))
     elif action == "chk":
         await show_markup(cards.checklist_kb(task))
     elif action == "chktog":
@@ -447,14 +533,13 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("🧹 پاک شد")
         await show(cards.checklist_kb)
     elif action in PROMPTS and private:
-        db.set_state(user["user_id"], action, tid, q.message.message_id)
         await q.answer()
-        await redraw(*prompt_view(action, task))
+        db.set_state(user["user_id"], action, tid, await redraw(*prompt_view(action, task)))
 
     # ---- reading ----
     elif action == "files" and private:
         await q.answer()
-        for f in db.q_all("SELECT * FROM v2_files WHERE task_id = ? ORDER BY id", (tid,)):
+        for f in cards.card_files(tid)[1]:  # the others are visible in the card itself
             try:
                 await getattr(context.bot, SENDERS[f["kind"]])(q.message.chat_id, f["file_id"])
             except TelegramError as exc:
@@ -462,9 +547,9 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "full" and private:
         await q.answer()
         for part in split_text(task["description"] or "—"):
-            await context.bot.send_message(q.message.chat_id, part, disable_web_page_preview=True)
+            await context.bot.send_message(q.message.chat_id, cards.rich(part), **HTML)
 
-    # ---- deleting (admins only; the archive keeps the card) ----
+    # ---- deleting (creator or admin; the archive keeps the card) ----
     elif action == "del":
         await show_markup(cards.kb([[cards.b("🗑 بله، حذف شود", "delyes", tid), cards.b("« نه", "open", tid)]]))
     elif action == "delyes":
@@ -483,16 +568,27 @@ async def apply_state(update, context, user, state):
     is removed, so the whole conversation stays one message."""
     message, action, tid = update.effective_message, state["action"], state["task_id"]
     text, media = (message.text or message.caption or "").strip(), extract_media(message)
-    uid, task = user["user_id"], db.get_task(tid) if tid else None
+    uid, task = user["user_id"], db.get_task(tid) if tid and action != "rename" else None
 
     async def finish(view):
         done = state["message_id"] and await edit_card(context.bot, message.chat_id, state["message_id"], *view)
         if not done:
-            sent = await context.bot.send_message(message.chat_id, view[0], reply_markup=view[1], **HTML)
+            sent = await send_card(context.bot, message.chat_id, *view)
             if db.get_state(uid):  # still waiting for an answer
                 db.set_state(uid, action, tid, sent.message_id)
         await delete_quietly(message)
 
+    if action == "rename":  # task_id holds the id of the user
+        target = db.get_user(tid)
+        problem = None if target and cards.is_admin(user) else "این کاربر پیدا نشد."
+        if not problem:
+            problem = await rename_user(context, tid, "" if text == "-" else text) if text else "اسم رو به صورت متن بفرست."
+            if problem:
+                await finish(rename_prompt(target, problem))
+                return
+        db.clear_state(uid)
+        await finish(user_view(db.get_user(tid)) if not problem else users_view())
+        return
     if action == "new":
         new_id = await create_task(context, user, text, media)
         if not new_id:
@@ -540,7 +636,7 @@ async def apply_state(update, context, user, state):
     db.clear_state(uid)
     task = db.get_task(tid)
     markup = cards.checklist_kb(task) if action == "chkadd" else cards.private_kb(task, user)
-    await finish((cards.card_text(task), markup))
+    await finish(cards.card_view(task, markup))
     schedule_sync(context, tid, skip=state["message_id"])
 
 
@@ -638,7 +734,7 @@ def user_kb(user):
             rows.append([u("❌ رد", "block")])
     else:
         rows = [[u("👤 تبدیل به عضو عادی", "member") if cards.is_admin(user) else u("👑 ادمین کن", "admin")],
-                [u("🚫 حذف دسترسی", "block")]]
+                [u("✏️ تغییر اسم", "rename"), u("🚫 حذف دسترسی", "block")]]
     if user["status"] != "pending":
         rows.insert(0, [cards.B("📋 تسک‌هاش", callback_data=f"m:list:u{uid}:0")])
     return cards.kb(rows + [[cards.B("« کاربران", callback_data="u:list")]])
@@ -688,6 +784,40 @@ def users_view():
             cards.kb(rows + [[cards.B("« پنل", callback_data="u:panel")]]))
 
 
+def user_view(target):
+    uid, c = target["user_id"], db.counts(target["user_id"])
+    status = {"active": "ادمین 👑" if cards.is_admin(target) else "عضو 👤", "pending": "منتظر تأیید ⏳",
+              "blocked": "بدون دسترسی 🚫"}[target["status"]]
+    text = f"<b>{cards.person(uid)}</b>\n<code>{uid}</code>\n{status}\nتسک باز: {fa(c['todo'] + c['doing'])}"
+    if target["status"] == "blocked" and c["todo"] + c["doing"]:
+        text += "\n⚠️ تسک‌های بازش هنوز به اسم خودشه؛ مسئولشون رو عوض کن."
+    return text, user_kb(target)
+
+
+def rename_prompt(target, error=""):
+    return ((f"❌ {error}\n\n" if error else "") + f"✏️ اسم جدید <b>{esc(target['name'])}</b> رو بفرست.\n"
+            "همین اسم توی تسک‌ها میاد. (برای برگشتن به اسم تلگرامش: -)",
+            cards.kb([[cards.B("✖️ انصراف", callback_data=f"u:view:{target['user_id']}")]]))
+
+
+async def rename_user(context, uid, name):
+    """Set the name shown in tasks; empty = the Telegram name. Returns an error text or None."""
+    name = " ".join(name.split())
+    if len(name) > 60:
+        return "اسم حداکثر ۶۰ حرف باشه."
+    if name and any(u["user_id"] != uid and db.name_key(u["name"]) == db.name_key(name) for u in db.active_users()):
+        return "یه کاربر دیگه همین اسم رو داره؛ یه اسم متفاوت بذار."
+    if not name:
+        try:
+            db.q_exec("UPDATE v2_users SET name = ? WHERE user_id = ?",
+                      ((await context.bot.get_chat(uid)).full_name or str(uid), uid))
+        except TelegramError as exc:  # it will be updated at their next message
+            logger.info("Cannot read the name of user %s: %s", uid, exc)
+    db.set_name(uid, name or None)
+    context.application.create_task(sync_all(context.bot, "'todo','doing'"))
+    return None
+
+
 async def set_access(bot, target, action):
     """action: member / admin / block. False for the fixed admins of ADMIN_IDS."""
     uid = target["user_id"]
@@ -718,37 +848,37 @@ async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("🔁 شروع شد؛ برای تسک‌های زیاد چند دقیقه طول می‌کشه")
         context.application.create_task(sync_all(context.bot, "'todo','doing'"))
         return
+    db.clear_state(me["user_id"])  # also the "cancel" button of the rename question
     if action in ("list", "panel"):
         await q.answer()
         text, markup = users_view() if action == "list" else await panel_view(context.bot)
-        await edit_card(context.bot, q.message.chat_id, q.message.message_id, text, markup)
+        await edit_card(context.bot, q.message.chat_id, q.message.message_id, text, markup, menu=True)
         return
     target = db.get_user(int(rest[0]))
     if not target:
         await q.answer("پیدا نشد.", show_alert=True)
         return
     uid = target["user_id"]
+    if action == "rename":
+        await q.answer()
+        db.set_state(me["user_id"], "rename", uid, q.message.message_id)
+        await edit_card(context.bot, q.message.chat_id, q.message.message_id, *rename_prompt(target))
+        return
     if action != "view" and not await set_access(context.bot, target, action):
         await q.answer("ادمین اصلیه؛ فقط از ADMIN_IDS میشه برش داشت.", show_alert=True)
         return
     await q.answer("✅" if action != "view" else None)
-    target = db.get_user(uid)
-    c = db.counts(uid)
-    status = {"active": "ادمین 👑" if cards.is_admin(target) else "عضو 👤", "pending": "منتظر تأیید ⏳",
-              "blocked": "بدون دسترسی 🚫"}[target["status"]]
-    text = f"<b>{esc(target['name'])}</b>\n<code>{uid}</code>\n{status}\nتسک باز: {fa(c['todo'] + c['doing'])}"
-    if target["status"] == "blocked" and c["todo"] + c["doing"]:
-        text += "\n⚠️ تسک‌های بازش هنوز به اسم خودشه؛ مسئولشون رو عوض کن."
-    await edit_card(context.bot, q.message.chat_id, q.message.message_id, text, user_kb(target))
+    await edit_card(context.bot, q.message.chat_id, q.message.message_id, *user_view(db.get_user(uid)))
 
 
 async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Keep names and usernames current (needed for @username assignment)."""
+    """Keep usernames current (needed for @username assignment), and names that no admin has set."""
     u = update.effective_user
     if u and not u.is_bot:
-        db.q_exec("UPDATE v2_users SET name = ?, username = ? WHERE user_id = ? "
-                  "AND (name <> ? OR COALESCE(username, '') <> ?)",
-                  (u.full_name, u.username, u.id, u.full_name, u.username or ""))
+        db.q_exec("UPDATE v2_users SET username = ? WHERE user_id = ? AND COALESCE(username, '') <> ?",
+                  (u.username, u.id, u.username or ""))
+        db.q_exec("UPDATE v2_users SET name = ? WHERE user_id = ? AND custom_name = 0 AND name <> ?",
+                  (u.full_name, u.id, u.full_name))
 
 
 # ================================================================ commands ====
@@ -782,7 +912,7 @@ async def start_command(update, context, user):
     if arg[:1] == "t" and arg[1:].isdigit():  # deep link from a team card
         task = db.get_task(int(arg[1:]))
         if task:
-            await message.reply_text(cards.card_text(task), reply_markup=cards.private_kb(task, user), **HTML)
+            await send_card(context.bot, message.chat_id, *cards.card_view(task, cards.private_kb(task, user)))
             return
     text, markup = cards.home_view(user)
     await message.reply_text(text, reply_markup=markup, **HTML)
@@ -827,8 +957,7 @@ async def new_command(update, context, user):
     if not task_id:
         await message.reply_text("عنوان تسک خالیه.")
     elif private:
-        text, markup = cards.wizard_view(db.get_task(task_id), user)
-        await context.bot.send_message(chat.id, text, reply_markup=markup, **HTML)
+        await send_card(context.bot, chat.id, *cards.wizard_view(db.get_task(task_id), user))
         await delete_quietly(message)
     else:
         await delete_quietly(message)
@@ -874,7 +1003,12 @@ async def adduser_command(update, context, user):
     if known and known["status"] == "active":
         await update.effective_message.reply_text("این کاربر از قبل فعاله.")
         return
-    db.save_user(uid, "active", name=" ".join(context.args[1:]) or None)
+    name = " ".join(context.args[1:])[:60]
+    db.save_user(uid, "active")
+    problem = await rename_user(context, uid, name) if name else None
+    if problem:
+        await update.effective_message.reply_text(f"✅ اضافه شد، ولی اسمش ثبت نشد: {problem}")
+        return
     await update.effective_message.reply_text("✅ اضافه شد. برای گرفتن یادآور باید خودش یک بار به بات /start بده.")
 
 
@@ -943,12 +1077,13 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     _, action, *rest = q.data.split(":")
     db.clear_state(user["user_id"])
+    media = None
     if action == "make":  # "yes, make it a task" under a plain message
         source = q.message.reply_to_message
         task_id = source and await create_task(context, user, (source.text or source.caption or "").strip(),
                                                extract_media(source))
         if task_id:
-            text, markup = cards.wizard_view(db.get_task(task_id), user)
+            text, markup, media = cards.wizard_view(db.get_task(task_id), user)
         else:
             text, markup = prompt_view("new", error="اون پیام پیدا نشد؛ دوباره بفرستش.")
             db.set_state(user["user_id"], "new", message_id=q.message.message_id)
@@ -964,9 +1099,9 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         text, markup = cards.home_view(user)
     # this message may have been a tracked task card; it is a menu now
-    db.q_exec("DELETE FROM v2_cards WHERE kind = 'dm' AND chat_id = ? AND message_id = ?",
+    db.q_exec("DELETE FROM v2_cards WHERE kind LIKE 'dm:%' AND chat_id = ? AND message_id = ?",
               (q.message.chat_id, q.message.message_id))
-    await edit_card(context.bot, q.message.chat_id, q.message.message_id, text, markup)
+    await edit_card(context.bot, q.message.chat_id, q.message.message_id, text, markup, media, menu=True)
 
 
 # =========================================================== scheduled jobs ====
@@ -1005,7 +1140,7 @@ async def evening_job(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def nightly_job(context: ContextTypes.DEFAULT_TYPE):
-    """Refresh "days left" on open cards; cards somebody deleted get posted again."""
+    """Cards somebody deleted get posted again."""
     await sync_all(context.bot, "'todo','doing'")
 
 
@@ -1049,7 +1184,7 @@ def add_handlers(app):
         app.add_handler(CommandHandler(names, fn, filters=new_only))
     app.add_handler(CallbackQueryHandler(on_task_button, pattern=r"^t:\w+:\d+(:\w+)?$"))
     app.add_handler(CallbackQueryHandler(on_menu_button, pattern=r"^m:(home|new|make|all|team|list:\w+:\d+)$"))
-    app.add_handler(CallbackQueryHandler(on_user_button, pattern=r"^u:(list|panel|digest|sync|(view|member|admin|block):\d+)$"))
+    app.add_handler(CallbackQueryHandler(on_user_button, pattern=r"^u:(list|panel|digest|sync|(view|member|admin|block|rename):\d+)$"))
     content = new_only & ~filters.COMMAND & (
         filters.TEXT | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.Document.ALL
         | filters.AUDIO | filters.VOICE | filters.VIDEO_NOTE)

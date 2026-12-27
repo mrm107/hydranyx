@@ -7,7 +7,8 @@ from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup
 
 import db
 from util import (
-    DUE_TAGS, esc, fa, fmt_duration, fmt_jdate, fmt_jdt, parse_date, progress_bar, to_local, today, visible_len,
+    DUE_TAGS, esc, fa, fmt_jdate, parse_date, progress_bar, tg_len, to_local, today,
+    visible_len,
 )
 
 STATUS_LABEL = {"todo": "📋 Todo", "doing": "🔄 Doing", "done": "✅ Done", "deleted": "🗑 حذف‌شده"}
@@ -17,7 +18,8 @@ PRIORITY_TAGS = {
     "متوسط": 3, "medium": 3, "کم": 4, "low": 4,
 }
 MAX_TITLE, MAX_DESC, MAX_ITEM, MAX_ITEMS, MAX_NOTE = 200, 4000, 100, 20, 300
-TG_TEXT = 4096
+TG_TEXT, TG_CAPTION = 4096, 1024  # Telegram's limits for a message, and for text under a photo or file
+VISUAL = ("photo", "video", "animation")  # shown inside the card; everything else is an attachment
 PAGE = 8
 SEP = "━━━━━━━━━━━━━━"
 
@@ -26,14 +28,53 @@ def kb(rows):
     return InlineKeyboardMarkup([row for row in rows if row])
 
 
-def person(user_id, link=True):
+def profile_url(user):
+    return f"https://t.me/{user['username']}" if user["username"] else f"tg://user?id={user['user_id']}"
+
+
+def person(user_id, link=True, ping=False):
+    """Linked name. ping = a real mention, which notifies the person when a new card is posted."""
     if user_id == 0:  # changes made in the web panel
         return "پنل وب"
     user = db.get_user(user_id) if user_id else None
     if not user:
         return "—"
     name = esc(user["name"])
-    return f'<a href="tg://user?id={user_id}">{name}</a>' if link else name
+    url = f"tg://user?id={user_id}" if ping else profile_url(user)
+    return f'<a href="{url}">{name}</a>' if link else name
+
+
+def people(task):
+    """Linked names of everybody the task is assigned to."""
+    return "، ".join(person(u["user_id"], ping=True) for u in db.assignees(task["id"]))
+
+
+HASHTAG_RE = re.compile(r"(?<![\w/&#])#([\w\u200c]+)")
+
+
+def rich(text):
+    """HTML of free text; "#name" of a user becomes their linked name. Never longer than the original."""
+    out, end = [], 0
+    for m in HASHTAG_RE.finditer(text or ""):
+        user = db.user_by_name(m.group(1))
+        if user:
+            label = esc(m.group(1).replace("_", " "))
+            out += [esc(text[end:m.start()]), f'<a href="{profile_url(user)}">{label}</a>']
+            end = m.end()
+    return "".join(out) + esc((text or "")[end:])
+
+
+def card_files(task_id):
+    """(files that can be shown inside the card, the remaining attachments).
+
+    All images can be shown (one at a time); without images the first file is.
+    """
+    files = db.files_of(task_id)
+    shown = [f for f in files if f["kind"] in VISUAL]
+    if not shown:
+        shown = [f for f in files if f["kind"] != "video_note"][:1]  # Telegram: no caption on those
+    ids = {f["id"] for f in shown}
+    return shown, [f for f in files if f["id"] not in ids]
 
 
 def is_admin(user):
@@ -41,36 +82,27 @@ def is_admin(user):
 
 
 def can_manage(task, user):
-    return is_admin(user) or task["assignee_id"] == user["user_id"]
+    return is_admin(user) or user["user_id"] in db.assignee_ids(task["id"])
 
 
 def can_assign(task, user):
-    """The creator may also pick someone while the task has no assignee yet."""
-    return can_manage(task, user) or (task["assignee_id"] is None and task["creator_id"] == user["user_id"])
+    """The creator may also choose who does it."""
+    return can_manage(task, user) or task["creator_id"] == user["user_id"]
+
+
+def can_delete(task, user):
+    return is_admin(user) or task["creator_id"] == user["user_id"]
 
 
 # ================================================================== cards ====
-
-def due_label(task):
-    due = date.fromisoformat(task["due_date"])
-    label = fmt_jdate(due)
-    if task["status"] == "done":
-        late = to_local(task["completed_at"]).date() > due
-        return label + (" · 🐢 با تأخیر" if late else " · 👌 به‌موقع")
-    if task["status"] == "deleted":
-        return label
-    delta = (due - today()).days
-    if delta < 0:
-        return f"{label} · ⚠️ <b>{fa(-delta)} روز گذشته</b>"
-    return label + " · " + {0: "⏳ <b>امروز</b>", 1: "فردا"}.get(delta, f"{fa(delta)} روز مانده")
-
 
 def card_text(task):
     """HTML of a task card."""
     tid, status = task["id"], task["status"]
     checklist = db.q_all("SELECT * FROM v2_checklist WHERE task_id = ? ORDER BY id", (tid,))
     notes = db.q_all("SELECT * FROM v2_notes WHERE task_id = ? ORDER BY id DESC", (tid,))
-    files = db.q_one("SELECT COUNT(*) AS n FROM v2_files WHERE task_id = ?", (tid,))["n"]
+    shown, files = card_files(tid)
+    limit = TG_CAPTION if shown else TG_TEXT
 
     title = f"<b>{esc(task['title'])}</b>"
     if status == "done":
@@ -78,41 +110,64 @@ def card_text(task):
     elif status == "deleted":
         title = f"🗑 <s>{title}</s>"
 
-    tail = []
+    head = [""]
     if checklist:
         done = sum(1 for i in checklist if i["done"])
-        tail += ["", f"{progress_bar(done, len(checklist))} {fa(done)}/{fa(len(checklist))}"]
-        tail += [f"✅ <s>{esc(i['text'])}</s>" if i["done"] else f"⬜ {esc(i['text'])}" for i in checklist]
+        head += [f"{progress_bar(done, len(checklist))} {fa(done)}/{fa(len(checklist))}"]
+    items = [f"✅ <s>{esc(i['text'])}</s>" if i["done"] else f"⬜ {esc(i['text'])}" for i in checklist]
+    tail = []
     icon, name = PRIORITIES[task["priority"]]
-    tail += ["", f"{icon} {name}"]
+    tail += [f"{icon} {name}"]
     if task["due_date"]:
-        tail.append(f"📅 {due_label(task)}")
-    tail.append(f"👤 {person(task['assignee_id'])}" if task["assignee_id"] else "👤 بدون مسئول")
+        tail.append(f"📅 {fmt_jdate(date.fromisoformat(task['due_date']))}")
+    who = people(task)
+    if who:
+        tail.append(f"{'👥' if len(db.assignee_ids(tid)) > 1 else '👤'} {who}")
     line = STATUS_LABEL[status]
     if status == "done":
-        line += f" · {fmt_jdt(task['completed_at'])}"
-        if task["started_at"]:
-            line += f" · ⏱ {fmt_duration(task['started_at'], task['completed_at'])}"
+        line += f" · {fmt_jdate(to_local(task['completed_at']).date())}"
     tail.append(line)
     if files or notes:
         tail.append("")
     if files:
-        tail.append(f"📎 {fa(files)} پیوست")
+        tail.append(f"📎 {esc((files[0]['file_name'] or 'فایل')[:60])}")
     for note in notes[:3][::-1]:
         text = note["text"][:120] + ("…" if len(note["text"]) > 120 else "")
-        tail.append(f"💬 {person(note['user_id'], link=False)}: {esc(text)}")
-    tail += ["", f"<code>#{tid}</code> · ثبت: {person(task['creator_id'], link=False)} · {fmt_jdt(task['created_at'])}"]
+        tail.append(f"💬 {person(note['user_id'])}: {rich(text)}")
+    tail += ["", f"<code>#{tid}</code>"]
 
-    desc = task["description"]
-    if not desc:
-        return "\n".join([title] + tail)
-    room = TG_TEXT - visible_len("\n".join([title, "", ""] + tail))
-    if visible_len(esc(desc)) > room:
-        short = desc[:max(room - 1, 0)]
-        while short and visible_len(esc(short)) > room - 1:
-            short = short[:-20]
-        desc = short + "…"
-    return "\n".join([title, "", esc(desc)] + tail)
+    # lines starting with an English word ("Todo") or a number would be left-aligned
+    head, tail = ([f"\u200f{line}" if line else "" for line in part] for part in (head, tail))
+
+    # a caption is short: show fewer checklist items until the rest and some description fit
+    desc = task["description"] or ""
+    wanted = min(tg_len(desc), 200)
+    for keep in range(len(items), -1, -1):
+        more = [f"… و {fa(len(items) - keep)} آیتم دیگه"] if keep < len(items) else []
+        body = head + items[:keep] + more + ([""] if items else []) + tail
+        room = limit - visible_len("\n".join([title, "", ""] + body))
+        if room >= wanted:
+            break
+    if not desc or room < 2:
+        return "\n".join([title] + body)
+    if tg_len(desc) > room:
+        while tg_len(desc) > room - 1:
+            desc = desc[:-max(1, (tg_len(desc) - room + 1) // 2)]
+        desc += "…"
+    return "\n".join([title, "", rich(desc)] + body)
+
+
+def card_view(task, markup, index=0):
+    """(text, buttons, file shown inside the message) of a task card."""
+    shown = card_files(task["id"])[0]
+    return card_text(task), markup, shown[index % len(shown)] if shown else None
+
+
+def gallery_row(task, index):
+    """Pages through the images inside the same message."""
+    n = len(card_files(task["id"])[0])
+    index = index % n if n else 0
+    return [b(f"🖼 تصویر بعدی ({fa(index + 1)} از {fa(n)})", "img", task["id"], (index + 1) % n)] if n > 1 else []
 
 
 def b(label, action, tid, *args):
@@ -123,39 +178,43 @@ def status_row(task):
     t = task["id"]
     if task["status"] == "todo":
         row = [b("▶️ انجام میدم", "start", t)]
-        return row + [b("✅ انجام شد", "done", t)] if task["assignee_id"] else row
+        return row + [b("✅ انجام شد", "done", t)] if db.assignee_ids(t) else row
     if task["status"] == "doing":
         return [b("✅ انجام شد", "done", t), b("↩️ برگشت به Todo", "back", t)]
     return [b("🔄 بازگشایی", "reopen", t)]
 
 
-def team_kb(task, bot_username):
+def team_kb(task, bot_username, index=0):
     """Buttons on the shared card; the rest of the management happens in private chat."""
     t = task["id"]
     more = [B("⚙️ مدیریت و جزئیات", url=f"https://t.me/{bot_username}?start=t{t}")]
-    assign = [b("👤 تعیین مسئول", "asg", t)] if task["status"] != "done" and not task["assignee_id"] else []
-    return kb([status_row(task), assign, more])
+    assign = [b("👤 تعیین مسئول", "asg", t)] if task["status"] != "done" and not db.assignee_ids(t) else []
+    return kb([gallery_row(task, index), status_row(task), assign, more])
 
 
-def private_kb(task, user):
+def private_kb(task, user, index=0):
     """Card buttons in private chat, limited to what this user may do."""
     t, rows = task["id"], []
     if task["status"] == "deleted":
         return kb([[B("« منو", callback_data="m:home")]])
-    if can_manage(task, user) or task["assignee_id"] is None:
+    rows.append(gallery_row(task, index))
+    if can_manage(task, user) or not db.assignee_ids(t):
         rows.append(status_row(task))
-    if task["status"] != "done" and task["assignee_id"] is None and can_assign(task, user):
+    # others find it under "edit"
+    if task["status"] != "done" and can_assign(task, user) and not (can_manage(task, user) and db.assignee_ids(t)):
         rows.append([b("👤 تعیین مسئول", "asg", t)])
     tools = [b("💬 یادداشت / فایل", "note", t)]
-    if can_manage(task, user) and (task["status"] != "done" or is_admin(user)):
+    if can_manage(task, user) and task["status"] != "done":
         tools.insert(0, b("✏️ ویرایش", "edit", t))
     rows.append(tools)
     reading = []
-    if db.q_one("SELECT id FROM v2_files WHERE task_id = ? LIMIT 1", (t,)):
+    if card_files(t)[1]:
         reading.append(b("📎 پیوست‌ها", "files", t))
-    if task["description"] and esc(task["description"]) not in card_text(task):
+    if task["description"] and rich(task["description"]) not in card_text(task):
         reading.append(b("📄 متن کامل", "full", t))
     rows.append(reading)
+    if can_delete(task, user):
+        rows.append([b("🗑 حذف تسک", "del", t)])
     return kb(rows + [[B("« تسک‌های من", callback_data="m:list:mine:0"), B("🏠 منو", callback_data="m:home")]])
 
 
@@ -166,8 +225,6 @@ def edit_kb(task, user):
             [b("👤 مسئول", "asg", t), b("📅 مهلت", "due", t), b("🔺 اولویت", "pri", t)],
             [b("✏️ عنوان", "title", t), b("📝 توضیحات", "desc", t), b("☑️ چک‌لیست", "chk", t)],
         ]
-    if is_admin(user):
-        rows.append([b("🗑 حذف تسک", "del", t)])
     return kb(rows + [[b("« بازگشت", "open", t)]])
 
 
@@ -189,9 +246,10 @@ def due_kb(task):
 
 
 def assign_buttons(task, action, me=None):
-    """Team members two per row; in private chat the user comes first as "me"."""
+    """Team members two per row, pressing one adds or removes them; in private chat the user comes first as "me"."""
+    chosen = db.assignee_ids(task["id"])
     people = sorted(db.active_users()[:90], key=lambda u: u["user_id"] != me)
-    buttons = [b(("✓ " if u["user_id"] == task["assignee_id"] else "")
+    buttons = [b(("✅ " if u["user_id"] in chosen else "")
                  + ("🙋 خودم" if u["user_id"] == me else u["name"][:24]), action, task["id"], u["user_id"])
                for u in people]
     return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
@@ -201,21 +259,23 @@ def assign_kb(task, me=None):
     return kb(assign_buttons(task, "setasg", me) + [[b("« بازگشت", "open", task["id"])]])
 
 
-def wizard_view(task, user):
+def wizard_view(task, user, assigning=False):
     """What to show after creating a task: the next open question, all in the same message."""
-    t, text = task["id"], card_text(task)
+    t, (text, markup, media) = task["id"], card_view(task, private_kb(task, user))
 
     def ask(question):
         # drop the card if both do not fit in one message
         full = f"{text}\n\n👇 <b>{question}</b>"
-        return full if visible_len(full) <= TG_TEXT else f"<b>{esc(task['title'])}</b>\n\n👇 <b>{question}</b>"
+        return full if visible_len(full) <= (TG_CAPTION if media else TG_TEXT) else f"<b>{esc(task['title'])}</b>\n\n👇 <b>{question}</b>"
 
-    if task["assignee_id"] is None:
-        return ask("مسئول این تسک کیه؟"), kb(assign_buttons(task, "wasg", user["user_id"])
-                                              + [[b("⏭ فعلاً بدون مسئول", "wasg", t, "none")]])
+    chosen = db.assignee_ids(t)
+    if assigning or not chosen:
+        go_on = b("✔️ ادامه", "wasg", t, "next") if chosen else b("⏭ فعلاً بدون مسئول", "wasg", t, "none")
+        return ask("مسئول این تسک کیه؟ (می‌تونی چند نفر رو بزنی)"), kb(assign_buttons(task, "wasg", user["user_id"])
+                                              + [[go_on]]), media
     if task["due_date"] is None:
-        return ask("مهلتش تا کیه؟"), kb(due_buttons(t, "wdue") + [[b("⏭ بدون مهلت", "wdue", t, "none")]])
-    return text, private_kb(task, user)
+        return ask("مهلتش تا کیه؟"), kb(due_buttons(t, "wdue") + [[b("⏭ بدون مهلت", "wdue", t, "none")]]), media
+    return text, markup, media
 
 
 def checklist_kb(task):
@@ -230,15 +290,17 @@ def checklist_kb(task):
 
 # ================================================================== lists ====
 
+MINE = "id IN (SELECT task_id FROM v2_assignees WHERE user_id = :uid)"
+NOBODY = "id NOT IN (SELECT task_id FROM v2_assignees)"
 LISTS = {
-    "mine": ("🙋 <b>تسک‌های من</b>", "status IN ('todo','doing') AND assignee_id = :uid",
+    "mine": ("🙋 <b>تسک‌های من</b>", f"status IN ('todo','doing') AND {MINE}",
              "status, priority, COALESCE(due_date,'9999'), id"),
-    "minedone": ("🏁 <b>انجام‌شده‌های من</b>", "status = 'done' AND assignee_id = :uid", "completed_at DESC"),
+    "minedone": ("🏁 <b>انجام‌شده‌های من</b>", f"status = 'done' AND {MINE}", "completed_at DESC"),
     "todo": ("📋 <b>Todo</b>", "status = 'todo'", "priority, COALESCE(due_date,'9999'), id"),
     "doing": ("🔄 <b>Doing</b>", "status = 'doing'", "priority, COALESCE(due_date,'9999'), id"),
     "done": ("✅ <b>Done</b>", "status = 'done'", "completed_at DESC"),
     "overdue": ("⚠️ <b>عقب‌افتاده</b>", "status IN ('todo','doing') AND due_date < :today", "due_date, priority, id"),
-    "free": ("🆓 <b>بدون مسئول</b>", "status IN ('todo','doing') AND assignee_id IS NULL", "priority, id"),
+    "free": ("🆓 <b>بدون مسئول</b>", f"status IN ('todo','doing') AND {NOBODY}", "priority, id"),
 }
 
 
@@ -276,8 +338,9 @@ def list_view(name, page, user):
     for task in tasks:
         icon = "🔄" if task["status"] == "doing" else PRIORITIES[task["priority"]][0]
         who = ""
-        if not name.startswith("mine") and task["assignee_id"]:
-            who = f" · {db.get_user(task['assignee_id'])['name'][:12]}"
+        chosen = [] if name.startswith("mine") else db.assignees(task["id"])
+        if chosen:
+            who = f" · {chosen[0]['name'][:12]}" + (f" +{fa(len(chosen) - 1)}" if len(chosen) > 1 else "")
         rows.append([b(f"{icon} {task['title'][:32]}{who}{short_due(task)}", "open", task["id"])])
     nav = []
     if page:
@@ -335,7 +398,7 @@ def personal_report(user, greeting):
 
 def team_report(title="📊 <b>وضعیت تیم</b>"):
     c = db.counts()
-    free = db.q_one("SELECT COUNT(*) AS n FROM v2_tasks WHERE status = 'todo' AND assignee_id IS NULL")["n"]
+    free = db.q_one(f"SELECT COUNT(*) AS n FROM v2_tasks WHERE status = 'todo' AND {NOBODY}")["n"]
     lines = [
         f"{title} · {fmt_jdate(today())}", SEP,
         f"\u200f📋 Todo: <b>{fa(c['todo'])}</b> \u200f· 🔄 Doing: <b>{fa(c['doing'])}</b>",
@@ -362,10 +425,12 @@ DATE_RE = re.compile(r"[\d۰-۹]{1,4}[/\-][\d۰-۹]{1,2}([/\-][\d۰-۹]{1,2})?|\
 def parse_quick_add(text):
     """First line = title, "- item" lines = checklist, other lines = description.
 
-    #priority, #due, dates and @user are picked up from the first line and from
-    later lines that consist only of such tags.
+    #priority, #due, dates, @user and #name are picked up from the first line and from
+    later lines that consist only of such tags. A #priority or #due inside a sentence of the
+    description counts too (the sentence stays as it is); a #name there is only a mention.
     """
-    data = {"priority": 3, "due_date": None, "assignee_id": None}
+    data = {"priority": 3, "due_date": None, "assignee_ids": []}
+    in_text = []
 
     def take(word):
         bare = word.lstrip("#").lower()
@@ -374,7 +439,9 @@ def parse_quick_add(text):
         elif word.startswith("#") and bare in DUE_TAGS:
             data["due_date"] = (today() + timedelta(days=DUE_TAGS[bare])).isoformat()
         elif word.startswith("@") and db.user_by_username(word):
-            data["assignee_id"] = db.user_by_username(word)["user_id"]
+            data["assignee_ids"].append(db.user_by_username(word)["user_id"])
+        elif word.startswith("#") and db.user_by_name(word[1:]):
+            data["assignee_ids"].append(db.user_by_name(word[1:])["user_id"])
         elif DATE_RE.fullmatch(word) and parse_date(word):
             data["due_date"] = parse_date(word).isoformat()
         else:
@@ -395,6 +462,13 @@ def parse_quick_add(text):
                 desc.append(" ".join(rest))
         else:
             desc.append(line)
+            in_text += [tag.lower() for tag in HASHTAG_RE.findall(line)]
+    explicit = dict(data)
+    for tag in in_text:  # tags outside a sentence win
+        if tag in PRIORITY_TAGS and explicit["priority"] == 3:
+            data["priority"] = PRIORITY_TAGS[tag]
+        elif tag in DUE_TAGS and not explicit["due_date"]:
+            data["due_date"] = (today() + timedelta(days=DUE_TAGS[tag])).isoformat()
     if len(title) > MAX_TITLE:  # a long first line continues in the description
         cut = title.rfind(" ", MAX_TITLE // 2, MAX_TITLE)
         cut = cut if cut > 0 else MAX_TITLE

@@ -20,10 +20,23 @@ import bot  # noqa: E402
 import cards  # noqa: E402
 import db  # noqa: E402
 import web  # noqa: E402
-from util import today, visible_len  # noqa: E402
+from util import fmt_jdate, today, visible_len  # noqa: E402
 
 TEAM, LOG = -1001, -1002
 NAMES = {1: "Admin", 2: "Ali", 3: "Sara", 9: "Stranger"}
+
+
+def dm_card(tid):
+    """The private card of a task that has only one."""
+    found = db.private_cards(tid)
+    assert len(found) < 2
+    return found[0] if found else None
+
+
+def owner(tid):
+    ids = db.assignee_ids(tid)
+    assert len(ids) < 2
+    return min(ids, default=None)
 
 
 class FakeTelegram(BaseRequest):
@@ -65,12 +78,23 @@ class FakeTelegram(BaseRequest):
         if name == "createForumTopic":
             self.next_id += 1
             return 200, {"message_thread_id": self.next_id, "name": p["name"], "icon_color": 1}
-        if name in ("editMessageText", "editMessageReplyMarkup"):
+        text = p.get("caption", p.get("text"))
+        if name == "editMessageMedia":
+            text = p["media"].get("caption")
+        if name.startswith(("send", "edit")) and text:
+            is_text = name in ("sendMessage", "editMessageText")
+            assert visible_len(text) <= (4096 if is_text else 1024), f"{name}: too long"
+        if name.startswith("editMessage"):
             msg = self.messages.get((chat, mid))
             if not msg:
                 return 400, "Bad Request: message to edit not found"
-            new = {"text": p.get("text", msg["text"]), "kb": p.get("reply_markup")}
-            if new == {k: msg[k] for k in new}:
+            if name == "editMessageText" and msg.get("media"):
+                return 400, "Bad Request: there is no text in the message to edit"
+            if name == "editMessageCaption" and not msg.get("media"):
+                return 400, "Bad Request: there is no caption in the message to edit"
+            media = p["media"]["media"] if name == "editMessageMedia" else msg.get("media")
+            new = {"text": text or msg["text"], "kb": p.get("reply_markup"), "media": media}
+            if new == {k: msg.get(k) for k in new}:
                 return 400, "Bad Request: message is not modified"
             msg.update(new)
             return 200, self.message(chat, mid)
@@ -81,7 +105,7 @@ class FakeTelegram(BaseRequest):
         if name.startswith("send"):
             self.next_id += 1
             self.messages[(chat, self.next_id)] = {
-                "text": p.get("text", name), "kb": p.get("reply_markup"), "thread": p.get("message_thread_id")}
+                "text": text or name, "media": p.get(name[4:].lower()), "kb": p.get("reply_markup"), "thread": p.get("message_thread_id")}
             return 200, self.message(chat, self.next_id)
         return 200, True
 
@@ -96,7 +120,7 @@ class FakeTelegram(BaseRequest):
 class BotTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         db.init_db()
-        for t in "settings users tasks checklist notes files events cards prompts".split():
+        for t in "settings users tasks assignees checklist notes files events cards prompts".split():
             db.q_exec(f"DELETE FROM v2_{t}")
         bot.prepare_db()
         for uid, name in ((2, "Ali"), (3, "Sara")):
@@ -162,14 +186,14 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         return db.q_one("SELECT * FROM v2_tasks ORDER BY id DESC LIMIT 1")
 
     def card(self, task, kind):
-        c = db.get_card(task["id"], kind)
+        c = dm_card(task["id"]) if kind == "dm" else db.get_card(task["id"], kind)
         return c and self.tg.messages[(c["chat_id"], c["message_id"])]
 
     async def test_full_flow(self):
         await self.setup_groups()
         self.assertIn("closeForumTopic", [n for n, _ in self.tg.calls])
         task = await self.make()
-        self.assertEqual((task["title"], task["priority"], task["assignee_id"], task["description"]),
+        self.assertEqual((task["title"], task["priority"], owner(task["id"]), task["description"]),
                          ("Login", 1, 2, "body"))
         self.assertEqual(task["due_date"], (today() + timedelta(days=1)).isoformat())
         self.assertEqual(self.card(task, "team")["thread"], db.get_setting("topic_todo"))
@@ -185,7 +209,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn((TEAM, old), self.tg.messages)
         self.assertIn("Doing", self.card(task, "dm")["text"])
 
-        await self.press(2, f"t:done:{task['id']}", mid=db.get_card(task["id"], "dm")["message_id"])
+        await self.press(2, f"t:done:{task['id']}", mid=dm_card(task["id"])["message_id"])
         self.assertEqual(self.card(task, "team")["thread"], db.get_setting("topic_done"))
         self.assertEqual(db.get_card(task["id"], "log")["message_id"], log_id)  # edited in place
         self.assertIn("✅ <s><b>Login", self.card(task, "log")["text"])
@@ -215,11 +239,49 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         tid = task["id"]
         await self.press(2, f"t:delyes:{tid}")
         self.assertEqual(db.get_task(tid)["status"], "todo")
+        self.assertIn("حداقل", await self.press(1, f"t:setasg:{tid}:2"))
         await self.press(1, f"t:setasg:{tid}:3")
-        self.assertEqual(db.get_card(tid, "dm")["chat_id"], 3)
+        await self.press(1, f"t:setasg:{tid}:2")
+        self.assertEqual(dm_card(tid)["chat_id"], 3)
         await self.press(1, f"t:start:{tid}")
-        self.assertEqual(db.get_task(tid)["assignee_id"], 3)
+        self.assertEqual(owner(tid), 3)
         await self.press(1, f"t:delyes:{tid}")
+        self.assertIsNone(db.get_card(tid, "team"))
+        self.assertIn("🗑", self.card(task, "log")["text"])
+
+    async def test_several_assignees(self):
+        await self.setup_groups()
+        task = await self.make("Both @ali #Sara")
+        tid = task["id"]
+        self.assertEqual(db.assignee_ids(tid), {2, 3})
+        self.assertRegex(self.card(task, "team")["text"], "👥 .*Ali.*، .*Sara")
+        mids = {c["chat_id"]: c["message_id"] for c in db.private_cards(tid)}
+        self.assertEqual(set(mids), {2, 3})
+        for uid in (2, 3):
+            self.assertEqual(db.counts(uid)["todo"], 1)
+        await self.press(3, f"t:start:{tid}", mid=mids[3])
+        self.assertIn("Doing", self.tg.messages[(2, mids[2])]["text"])  # the other copy follows
+        await self.press(3, f"t:setasg:{tid}:2", mid=mids[3])
+        self.assertEqual(db.assignee_ids(tid), {3})
+        self.assertIn("دیگه به تو سپرده نیست", self.tg.messages[(2, mids[2])]["text"])
+        await self.press(2, f"t:done:{tid}")
+        self.assertEqual(db.get_task(tid)["status"], "doing")
+        await self.press(3, f"t:done:{tid}", mid=mids[3])
+        self.assertEqual(db.get_task(tid)["status"], "done")
+
+    async def test_creator_deletes_own_task(self):
+        await self.setup_groups()
+        task = await self.make("Mine @ali", uid=3)
+        tid = task["id"]
+        self.assertNotIn("t:del:", str(self.card(task, "dm")["kb"]))  # assignee, not the creator
+        self.assertIn("فقط سازنده", await self.press(2, f"t:delyes:{tid}"))
+        self.assertEqual(db.get_task(tid)["status"], "todo")
+        await self.say(3, f"/start t{tid}")
+        self.assertIn(f"t:del:{tid}", self.last_kb(3))
+        await self.press(3, f"t:del:{tid}")
+        self.assertEqual(db.get_task(tid)["status"], "todo")  # asks first
+        await self.press(3, f"t:delyes:{tid}")
+        self.assertEqual(db.get_task(tid)["status"], "deleted")
         self.assertIsNone(db.get_card(tid, "team"))
         self.assertIn("🗑", self.card(task, "log")["text"])
 
@@ -241,10 +303,10 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         task = await self.make("free", uid=2)
         tid = task["id"]
         await self.press(3, f"t:setasg:{tid}:3")
-        self.assertIsNone(db.get_task(tid)["assignee_id"])
+        self.assertIsNone(owner(tid))
         await self.press(3, f"t:start:{tid}", TEAM)
         await self.press(2, f"t:start:{tid}", TEAM)
-        self.assertEqual(db.get_task(tid)["assignee_id"], 3)
+        self.assertEqual(owner(tid), 3)
 
     async def test_private_editing(self):
         await self.setup_groups()
@@ -252,7 +314,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.say(2, "from pv")
         tid = db.q_one("SELECT id FROM v2_tasks")["id"]
         await self.press(2, f"t:setasg:{tid}:2")
-        for action, text in (("title", "new title"), ("desc", "d" * 4000), ("chkadd", "a\nb"), ("duetext", "+5"),
+        for action, text in (("title", "new title"), ("desc", "d" * 4000), ("chkadd", "a" * 90 + "\nb"), ("duetext", "+5"),
                              ("note", "hello")):
             await self.press(2, f"t:{action}:{tid}")
             await self.say(2, text)
@@ -260,6 +322,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((task["title"], task["due_date"]), ("new title", (today() + timedelta(days=5)).isoformat()))
         self.assertLessEqual(visible_len(self.card(task, "log")["text"]), 4096)
         self.assertIn("t:full:", self.last_kb(2))
+        self.assertIn("\n\u200f📋 Todo\n", self.card(task, "team")["text"])  # right-aligned
         self.assertIn("hello", self.card(task, "team")["text"])
         item = db.q_one("SELECT id FROM v2_checklist")["id"]
         await self.press(2, f"t:chktog:{tid}:{item}")
@@ -288,12 +351,14 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         tid = db.q_one("SELECT id FROM v2_tasks")["id"]
         self.assertIn("مسئول این تسک کیه", chat()[menu]["text"])
         await self.press(1, f"t:wasg:{tid}:2", mid=menu)
+        self.assertIn("مسئول این تسک کیه", chat()[menu]["text"])  # more people can be chosen
+        await self.press(1, f"t:wasg:{tid}:next", mid=menu)
         self.assertIn("مهلتش تا کیه", chat()[menu]["text"])
         await self.press(1, f"t:wdue:{tid}:1", mid=menu)
         self.assertNotIn("👇", chat()[menu]["text"])
         task = db.get_task(tid)
-        self.assertEqual((task["assignee_id"], task["due_date"]), (2, (today() + timedelta(days=1)).isoformat()))
-        self.assertIn("فردا", self.card(task, "dm")["text"])
+        self.assertEqual((owner(task["id"]), task["due_date"]), (2, (today() + timedelta(days=1)).isoformat()))
+        self.assertIn(f"📅 {fmt_jdate(today() + timedelta(days=1))}\n", self.card(task, "dm")["text"])
         # a wrong answer keeps the question open, in the same message
         await self.press(1, f"t:duetext:{tid}", mid=menu)
         await self.say(1, "blah")
@@ -333,7 +398,134 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.say(3, "a note", TEAM, thread=db.get_setting("topic_todo"),
                        reply_to_message={"message_id": mid, "date": 1, "chat": self.chat(TEAM)})
         self.assertIn("a note", self.card(tasks[0], "team")["text"])
-        self.assertIn("۲ پیوست", self.card(tasks[0], "team")["text"])
+        self.assertNotIn("تصویر", self.card(tasks[0], "team")["text"])
+        self.assertNotIn("📎", self.card(tasks[0], "team")["text"])
+
+    @staticmethod
+    def photo(fid):
+        return [{"file_id": fid, "file_unique_id": fid, "width": 1, "height": 1}]
+
+    @staticmethod
+    def doc(fid, name):
+        return {"file_id": fid, "file_unique_id": fid, "file_name": name}
+
+    async def reply(self, uid, task, text=None, **extra):
+        mid = db.get_card(task["id"], "team")["message_id"]
+        await self.say(uid, text, TEAM, thread=db.get_setting("topic_todo"),
+                       reply_to_message={"message_id": mid, "date": 1, "chat": self.chat(TEAM)}, **extra)
+
+    async def test_images_and_first_file_are_in_the_card(self):
+        await self.setup_groups()
+        task = await self.make("Pics @ali\n" + "متن " * 900)
+        tid, first_id = task["id"], db.get_card(task["id"], "team")["message_id"]
+        self.assertIsNone(self.card(task, "team")["media"])
+        # the first file is shown in the card, which stays the same message
+        await self.reply(1, task, document=self.doc("d1", "a<b>.pdf"))
+        for kind in ("team", "log", "dm"):
+            self.assertEqual(self.card(task, kind)["media"], "d1")
+        self.assertEqual(db.get_card(tid, "team")["message_id"], first_id)
+        self.assertNotIn("t:files", str(self.card(task, "dm")["kb"]))
+        self.assertIn("t:full", str(self.card(task, "dm")["kb"]))
+        # images take the place of the file, which becomes an attachment named on the card
+        for fid in ("p1", "p2"):
+            await self.reply(1, task, photo=self.photo(fid))
+        card = self.card(task, "team")
+        self.assertEqual(card["media"], "p1")
+        self.assertIn("📎 a&lt;b&gt;.pdf", card["text"])
+        dm = dm_card(tid)["message_id"]
+        await self.press(3, f"t:img:{tid}:1", TEAM, first_id)
+        self.assertEqual(self.card(task, "team")["media"], "p2")
+        await self.press(2, f"t:img:{tid}:1", mid=dm)
+        self.assertEqual(self.card(task, "dm")["media"], "p2")
+        self.assertIn("۲ از ۲", json.dumps(self.card(task, "dm")["kb"], ensure_ascii=False))
+        self.tg.calls.clear()
+        await self.press(2, f"t:files:{tid}", mid=dm)
+        self.assertEqual([p["document"] for n, p in self.tg.calls if n == "sendDocument"], ["d1"])
+        self.assertNotIn("sendPhoto", [n for n, _ in self.tg.calls])
+        # a prompt keeps the image; moving to another topic too; a menu replaces the message
+        await self.press(2, f"t:title:{tid}", mid=dm)
+        self.assertIn("عنوان جدید", self.tg.messages[(2, dm)]["text"])
+        await self.say(2, "New title")
+        self.assertIn("New title", self.tg.messages[(2, dm)]["text"])
+        await self.press(2, f"t:start:{tid}", mid=dm)
+        self.assertEqual(self.card(task, "team")["media"], "p1")
+        self.assertEqual(self.card(task, "team")["thread"], db.get_setting("topic_doing"))
+        await self.press(2, "m:home", mid=dm)
+        self.assertNotIn((2, dm), self.tg.messages)
+        self.assertIn("سلام", self.tg.texts(2)[-1])
+
+    async def test_voice_card_and_long_checklist(self):
+        await self.setup_groups()
+        task = await self.make("V @ali\n" + "\n".join("- " + "x" * 95 for _ in range(20)))
+        await self.reply(1, task, voice={"file_id": "v", "file_unique_id": "v", "duration": 1})
+        for kind in ("team", "log", "dm"):  # text can't be edited into a voice message -> replaced
+            self.assertEqual(self.card(task, kind)["media"], "v")
+        self.assertEqual(self.card(task, "team")["thread"], db.get_setting("topic_todo"))
+        self.assertEqual(sum("V" in t for t in self.tg.texts(TEAM)), 1)
+        self.assertIn("آیتم دیگه", self.card(task, "team")["text"])
+
+    async def test_new_task_with_photo_in_private(self):
+        await self.setup_groups()
+        menu = (await self.app.bot.send_message(1, "menu")).message_id
+        await self.press(1, "m:new", mid=menu)
+        await self.say(1, None, photo=self.photo("p"), caption="From pv")
+        tid = db.q_one("SELECT id FROM v2_tasks")["id"]
+        self.assertEqual(self.tg.messages[(1, menu)]["media"], "p")
+        self.assertIn("مسئول این تسک کیه", self.tg.messages[(1, menu)]["text"])
+        await self.press(1, f"t:wasg:{tid}:2", mid=menu)
+        self.assertEqual(self.card({"id": tid}, "dm")["media"], "p")
+        await self.say(1, f"/start t{tid}")
+
+    async def test_names_and_hashtags(self):
+        await self.setup_groups()
+        await self.make("T @ali")
+        task = db.q_one("SELECT * FROM v2_tasks")
+        await self.press(1, "u:view:2")
+        mid = max(m for c, m in self.tg.messages if c == 1)
+        await self.press(1, "u:rename:2", mid=mid)
+        await self.say(1, "sara")  # taken
+        self.assertIn("همین اسم", self.tg.messages[(1, mid)]["text"])
+        await self.say(1, "علی رضایی")
+        self.assertIn("علی رضایی", self.tg.messages[(1, mid)]["text"])
+        self.assertIsNone(db.get_state(1))
+        self.assertIn(">علی رضایی</a>", self.card(task, "team")["text"])
+        await self.say(2, "/start")  # the Telegram name must not come back
+        self.assertEqual(db.get_user(2)["name"], "علی رضایی")
+        await self.press(2, "u:rename:1")
+        self.assertIsNone(db.get_state(2))
+
+        task = await self.make("Title #علي_رضايي\nwith #Sara today #فوری #فردا & #other")
+        self.assertEqual((task["title"], owner(task["id"]), task["priority"]), ("Title", 2, 1))
+        self.assertEqual(task["due_date"], (today() + timedelta(days=1)).isoformat())
+        text = self.card(task, "team")["text"]
+        self.assertIn('with <a href="https://t.me/sara">Sara</a> today #فوری #فردا &amp; #other', text)
+        self.assertNotIn("ثبت:", text)
+        self.assertNotIn("👤", self.card(await self.make("nobody"), "team")["text"])
+        self.assertEqual((await self.make("x #کم\nnow #فوری"))["priority"], 4)
+
+    def test_old_database_is_upgraded(self):
+        if db.USE_PG:
+            self.skipTest("SQLite only")
+        path, db.DB_PATH = db.DB_PATH, os.path.join(_tmp.name, "old.sqlite3")
+        try:
+            db.q_exec("CREATE TABLE v2_users (user_id INTEGER PRIMARY KEY, username TEXT, name TEXT NOT NULL, "
+                      "role TEXT NOT NULL DEFAULT 'member', status TEXT NOT NULL DEFAULT 'pending')")
+            db.q_exec("CREATE TABLE v2_files (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, "
+                      "kind TEXT NOT NULL, file_id TEXT NOT NULL)")
+            db.q_exec("INSERT INTO v2_users (user_id, name) VALUES (5, 'Old')")
+            for ddl in db.SCHEMA.split(";"):
+                if "v2_tasks" in ddl or "v2_cards" in ddl:
+                    db.q_exec(ddl)
+            db.q_exec("INSERT INTO v2_tasks (title, creator_id, assignee_id, created_at) VALUES ('t', 5, 5, 'x')")
+            db.save_card(1, "dm", 5, None, 77)
+            db.init_db()
+            db.init_db()
+            self.assertEqual((db.get_user(5)["name"], db.get_user(5)["custom_name"]), ("Old", 0))
+            self.assertEqual(db.files_of(1), [])
+            self.assertEqual(db.assignee_ids(1), {5})
+            self.assertEqual(db.get_card(1, "dm:5")["message_id"], 77)
+        finally:
+            db.DB_PATH = path
 
     async def test_admin_panel(self):
         await self.setup_groups()
@@ -380,6 +572,9 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             _, body = await post("/users", user_id="50", name='<script>"x', role="admin")
             self.assertEqual(db.active_user(50)["role"], "admin")
             self.assertNotIn("<script>", body)
+            await post("/users/50", do="rename", name="Fifty")
+            self.assertEqual(db.get_user(50)["name"], "Fifty")
+            self.assertIn("همین اسم", (await post("/users/50", do="rename", name="ALI"))[1])
             await post("/users/50", do="member")
             self.assertEqual(db.active_user(50)["role"], "member")
             await post("/users/50", do="block")
@@ -397,8 +592,13 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             await post(f"/tasks/{tid}", do="save", assignee="2", priority="2", due="")
             self.assertIn("پنل وب", self.tg.texts(2)[0])
             self.assertIsNone(db.get_task(tid)["due_date"])
+            await post(f"/tasks/{tid}", do="save", assignee=["2", "3"], priority="2", due="")
+            self.assertEqual(db.assignee_ids(tid), {2, 3})
+            await post(f"/tasks/{tid}", do="save", priority="2", due="")
+            self.assertEqual(db.assignee_ids(tid), {2, 3})
+            await post(f"/tasks/{tid}", do="save", assignee="2", priority="2", due="")
             await post(f"/tasks/{tid}", do="save", assignee="50", priority="2", due="")
-            self.assertEqual(db.get_task(tid)["assignee_id"], 2)
+            self.assertEqual(owner(tid), 2)
             self.assertIn("Web task", (await post(f"/tasks/{tid}", do="start"))[1] +
                           await (await client.get("/tasks?f=doing")).text())
             await post(f"/tasks/{tid}", do="done")

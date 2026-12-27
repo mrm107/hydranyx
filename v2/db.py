@@ -28,7 +28,8 @@ SCHEMA = """
         username TEXT,
         name TEXT NOT NULL,
         role TEXT NOT NULL DEFAULT 'member',
-        status TEXT NOT NULL DEFAULT 'pending'
+        status TEXT NOT NULL DEFAULT 'pending',
+        custom_name INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS v2_tasks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,10 +39,15 @@ SCHEMA = """
         priority INTEGER NOT NULL DEFAULT 3,
         due_date TEXT,
         creator_id INTEGER NOT NULL,
-        assignee_id INTEGER,
+        assignee_id INTEGER,  -- old single assignee, moved to v2_assignees
         created_at TEXT NOT NULL,
         started_at TEXT,
         completed_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS v2_assignees (
+        task_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        PRIMARY KEY (task_id, user_id)
     );
     CREATE TABLE IF NOT EXISTS v2_checklist (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,7 +66,8 @@ SCHEMA = """
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         task_id INTEGER NOT NULL,
         kind TEXT NOT NULL,
-        file_id TEXT NOT NULL
+        file_id TEXT NOT NULL,
+        file_name TEXT
     );
     CREATE TABLE IF NOT EXISTS v2_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,6 +91,12 @@ SCHEMA = """
         message_id INTEGER
     )
 """
+
+# columns added after the first release: (table, column, type)
+NEW_COLUMNS = [
+    ("v2_users", "custom_name", "INTEGER NOT NULL DEFAULT 0"),  # 1 = set by an admin, Telegram must not overwrite it
+    ("v2_files", "file_name", "TEXT"),
+]
 
 
 def _pg_type(ddl):
@@ -214,6 +227,16 @@ def init_db():
     with db() as conn:
         for statement in SCHEMA.split(";"):
             conn.execute(_pg_type(statement) if USE_PG else statement)
+        for table, column, kind in NEW_COLUMNS:
+            if USE_PG:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {_pg_type(kind)}")
+            elif column not in [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+    if not get_setting("assignees_moved"):  # once: tasks used to have a single assignee and one private card
+        q_exec("INSERT OR IGNORE INTO v2_assignees (task_id, user_id) "
+               "SELECT id, assignee_id FROM v2_tasks WHERE assignee_id IS NOT NULL")
+        q_exec("UPDATE v2_cards SET kind = 'dm:' || chat_id WHERE kind = 'dm'")
+        set_setting("assignees_moved", 1)
     logger.info("Database: %s", "PostgreSQL" if USE_PG else f"SQLite ({DB_PATH})")
 
 
@@ -283,13 +306,32 @@ def user_by_username(username):
                  (username.lstrip("@").lower(),))
 
 
+def name_key(name):
+    """What a name is compared by: "علی رضایی", "علی_رضایی" and "علي رضايي" are the same person."""
+    return re.sub(r"[\s_\u200c]+", "", str(name)).translate(str.maketrans("يك", "یک")).lower()
+
+
+def user_by_name(name):
+    """The only active user with this name; None if nobody or several people have it."""
+    found = [u for u in active_users() if name_key(u["name"]) == name_key(name)]
+    return found[0] if len(found) == 1 else None
+
+
+def set_name(user_id, name):
+    """Name chosen by an admin. None = follow the Telegram name again (updated at their next message)."""
+    if name:
+        q_exec("UPDATE v2_users SET name = ?, custom_name = 1 WHERE user_id = ?", (name, user_id))
+    else:
+        q_exec("UPDATE v2_users SET custom_name = 0 WHERE user_id = ?", (user_id,))
+
+
 def save_user(user_id, status, role="member", name=None, username=None):
     """Create a user or change status/role; a known name is kept unless a new one is given."""
     q_exec("""INSERT INTO v2_users (user_id, username, name, role, status) VALUES (?, ?, ?, ?, ?)
               ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, status = excluded.status""",
            (user_id, username, name or str(user_id), role, status))
     if name:
-        q_exec("UPDATE v2_users SET name = ?, username = ? WHERE user_id = ?", (name, username, user_id))
+        q_exec("UPDATE v2_users SET name = ?, username = COALESCE(?, username) WHERE user_id = ?", (name, username, user_id))
 
 
 # ---- tasks --------------------------------------------------------------------------
@@ -298,8 +340,40 @@ def get_task(task_id):
     return q_one("SELECT * FROM v2_tasks WHERE id = ?", (task_id,))
 
 
+def assignees(task_id):
+    return q_all("SELECT u.* FROM v2_assignees a JOIN v2_users u ON u.user_id = a.user_id "
+                 "WHERE a.task_id = ? ORDER BY u.name, u.user_id", (task_id,))
+
+
+def assignee_ids(task_id):
+    return {row["user_id"] for row in q_all("SELECT user_id FROM v2_assignees WHERE task_id = ?", (task_id,))}
+
+
+def assign(task_id, user_id):
+    q_exec("INSERT OR IGNORE INTO v2_assignees (task_id, user_id) VALUES (?, ?)", (task_id, user_id))
+
+
+def unassign(task_id, user_id):
+    q_exec("DELETE FROM v2_assignees WHERE task_id = ? AND user_id = ?", (task_id, user_id))
+
+
+def private_cards(task_id):
+    """Each assignee has their own copy of the card; its kind is dm:<user id>."""
+    return q_all("SELECT * FROM v2_cards WHERE task_id = ? AND kind LIKE 'dm:%'", (task_id,))
+
+
 def get_card(task_id, kind):
     return q_one("SELECT * FROM v2_cards WHERE task_id = ? AND kind = ?", (task_id, kind))
+
+
+def files_of(task_id):
+    return q_all("SELECT * FROM v2_files WHERE task_id = ? ORDER BY id", (task_id,))
+
+
+def move_message(chat_id, old_id, new_id):
+    """A private message was replaced by a new one: follow it."""
+    q_exec("UPDATE v2_cards SET message_id = ? WHERE chat_id = ? AND message_id = ?", (new_id, chat_id, old_id))
+    q_exec("UPDATE v2_prompts SET message_id = ? WHERE user_id = ? AND message_id = ?", (new_id, chat_id, old_id))
 
 
 def save_card(task_id, kind, chat_id, thread_id, message_id):
@@ -339,5 +413,5 @@ def counts(user_id=None):
     params = {"today": today().isoformat(), "midnight": day_start_iso()}
     where = ""
     if user_id is not None:
-        where, params["uid"] = "WHERE assignee_id = :uid", user_id
+        where, params["uid"] = "WHERE id IN (SELECT task_id FROM v2_assignees WHERE user_id = :uid)", user_id
     return q_one(f"SELECT {COUNTS} FROM v2_tasks {where}", params)

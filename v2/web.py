@@ -244,16 +244,21 @@ async def users(request):
                 buttons.append(("block", "حذف دسترسی" if active else "رد", "danger"))
         forms = "".join(f'<button name="do" value="{a}" class="btn {css}">{label}</button>' for a, label, css in buttons)
         at = f"@{u['username']} · " if u["username"] else ""
-        rows += f"""<div class="row">{avatar(uid)}<div class="grow"><b>{e(u["name"])}</b>
+        rows += f"""<div class="row">{avatar(uid)}<div class="grow"><b>{cards.person(uid)}</b>
             <div class="muted num">{ltr(f"{at}{uid}")}</div></div><span class="badge {state[0]}">{state[1]}</span>
-            <form method="post" action="/users/{uid}" class="acts">{forms}</form></div>"""
+            <form method="post" action="/users/{uid}" class="acts">{forms}</form>
+            <details class="rename"><summary>تغییر اسم</summary><form method="post" action="/users/{uid}" class="form">
+            <label>اسم توی تسک‌ها<input name="name" maxlength="60" value="{e(u["name"])}"
+            placeholder="خالی = اسم تلگرامش"></label>
+            <button class="btn main" name="do" value="rename">ذخیره</button></form></details></div>"""
     return page("کاربران", f"""<div class="stack"><section class="panel"><h2>افزودن کاربر</h2>
         <form method="post" action="/users" class="form">
         <label>آیدی عددی<input name="user_id" inputmode="numeric" pattern="[0-9]+" dir="ltr" required></label>
         <label>نام<input name="name" maxlength="60" required></label>
         <label>نقش<select name="role">{options([("member", "عضو"), ("admin", "ادمین")])}</select></label>
         <button class="btn main">{icon("plus")}افزودن</button></form>
-        <p class="muted">هر کس آیدیش رو با {ltr("/id")} از بات می‌گیره. برای گرفتن پیام، خودش هم باید یک بار به بات {ltr("/start")} بده.</p>
+        <p class="muted">اسمی که اینجا می‌ذاری توی تسک‌ها میاد و با {ltr("#")}اسم میشه توی متن تسک صداش زد (فاصله = {ltr("_")}).
+        هر کس آیدیش رو با {ltr("/id")} از بات می‌گیره. برای گرفتن پیام، خودش هم باید یک بار به بات {ltr("/start")} بده.</p>
         </section><section class="panel"><h2>همه کاربران</h2>{rows or '<p class="empty">هنوز کاربری نیست.</p>'}
         </section></div>""", request, "users")
 
@@ -270,14 +275,21 @@ async def add_user(request):
     if known:
         await request.app[BOT].set_access(request.app[CTX].bot, known, role)
     else:
-        db.save_user(uid, "active", role=role, name=name)
+        db.save_user(uid, "active", role=role)
+    problem = await request.app[BOT].rename_user(request.app[CTX], uid, name)
+    if problem:
+        raise back("/users", f"کاربر {uid} اضافه شد، ولی اسمش ثبت نشد: {problem}")
     raise back("/users", f"{name} اضافه شد.")
 
 
 async def change_user(request):
-    target, action = db.get_user(int(request.match_info["id"])), (await request.post()).get("do")
-    if not target or action not in ("member", "admin", "block"):
+    form = await request.post()
+    target, action = db.get_user(int(request.match_info["id"])), form.get("do")
+    if not target or action not in ("member", "admin", "block", "rename"):
         raise web.HTTPNotFound()
+    if action == "rename":
+        problem = await request.app[BOT].rename_user(request.app[CTX], target["user_id"], form.get("name", ""))
+        raise back("/users", problem or "اسم ثبت شد؛ کارت تسک‌های باز هم به‌روز میشن.")
     if not await request.app[BOT].set_access(request.app[CTX].bot, target, action):
         raise back("/users", "این ادمین ثابته؛ فقط از ADMIN_IDS میشه برش داشت.")
     msg = "ثبت شد."
@@ -290,14 +302,14 @@ async def change_user(request):
 # =================================================================== tasks ====
 
 def task_fields(task=None):
-    people = [(u["user_id"], u["name"]) for u in db.active_users()]
-    current = task["assignee_id"] if task else None
-    if current is None:
-        people.insert(0, ("", "بدون مسئول"))
-    elif not db.active_user(current):  # blocked, but still holds the task
-        people.insert(0, (current, f"{db.get_user(current)['name']} 🚫"))
+    chosen = db.assignees(task["id"]) if task else []
+    ids = {u["user_id"] for u in chosen}
+    people = [u for u in chosen if u["status"] != "active"] + list(db.active_users())  # blocked ones may still hold it
+    boxes = "".join(f"""<label class="pick"><input type="checkbox" name="assignee" value="{u["user_id"]}"
+        {"checked" if u["user_id"] in ids else ""}>{e(u["name"])}{"" if u["status"] == "active" else " 🚫"}</label>"""
+                    for u in people)
     due = fmt_jdate_en(task["due_date"]) if task and task["due_date"] else ""
-    return f"""<label>مسئول<select name="assignee">{options(people, current)}</select></label>
+    return f"""<fieldset><legend>مسئول‌ها</legend>{boxes}</fieldset>
         <label>اولویت<select name="priority">{options([(p, f"{i} {n}") for p, (i, n) in cards.PRIORITIES.items()],
                                                    task["priority"] if task else 3)}</select></label>
         <label>مهلت<input name="due" value="{e(due)}" placeholder="1405/10/25 یا فردا" size="14"></label>"""
@@ -307,18 +319,18 @@ def fmt_jdate_en(iso):
     return fmt_jdate(date.fromisoformat(iso)).translate(EN_DIGITS)
 
 
-def read_fields(form, path, current=None):
-    """Validated assignee / priority / due date of a task form."""
-    raw, due_text, priority = form.get("assignee", ""), form.get("due", "").strip(), form.get("priority", "")
-    assignee = int(raw) if raw.isascii() and raw.isdigit() else None
-    if assignee is not None and assignee != current and not db.active_user(assignee):
+def read_fields(form, path, current=()):
+    """Validated assignees / priority / due date of a task form."""
+    raw, due_text, priority = form.getall("assignee", []), form.get("due", "").strip(), form.get("priority", "")
+    chosen = {int(x) for x in raw if x.isascii() and x.isdigit() and len(x) < 17}
+    if any(uid not in current and not db.active_user(uid) for uid in chosen):
         raise back(path, "این کاربر فعال نیست.")
     due = parse_date(due_text) if due_text else None
     if due_text and not due:
         raise back(path, "تاریخ رو نفهمیدم. مثال: 1405/10/25 یا +5 یا فردا")
     if priority not in ("1", "2", "3", "4"):
         raise web.HTTPBadRequest()
-    return {"assignee_id": assignee, "priority": int(priority), "due_date": due.isoformat() if due else None}
+    return {"assignee_ids": chosen, "priority": int(priority), "due_date": due.isoformat() if due else None}
 
 
 def task_card(task, name):
@@ -327,15 +339,16 @@ def task_card(task, name):
     if name not in ("board", *STAGES):
         tags += f'<span class="badge {status}">{STAGES[status]}</span>'
     steps = "".join(f'<button class="btn {"main" if i == 0 and status != "done" else ""}" name="do" value="{action}">{text}</button>'
-                    for i, (action, text) in enumerate(STEPS[status])) if task["assignee_id"] is not None else ""
+                    for i, (action, text) in enumerate(STEPS[status])) if db.assignee_ids(tid) else ""
     steps = f'<form method="post" action="{path}" class="acts">{steps}</form>' if steps else ""
     edit = f"""<form method="post" action="{path}" class="form">{task_fields(task)}
         <button class="btn main" name="do" value="save">ذخیره</button></form>""" if status != "done" else ""
-    desc = f'<p class="muted desc">{e(task["description"][:400])}</p>' if task["description"] else ""
-    who = cards.person(task["assignee_id"], link=False) if task["assignee_id"] else "بدون مسئول"
+    desc = f'<p class="muted desc">{cards.rich(task["description"][:400])}</p>' if task["description"] else ""
+    who = cards.people(task) or "بدون مسئول"
+    faces = "".join(avatar(u["user_id"], small=True) for u in db.assignees(tid)) or avatar(None, small=True)
     return f"""<article class="task {"closed" if status == "done" else ""}"><div class="tag-row">{tags}
         <span class="muted num">{ltr(f"#{tid}")}</span></div><h3>{e(task["title"])}</h3>{desc}
-        <div class="who">{avatar(task["assignee_id"], small=True)}{who}</div>{steps}
+        <div class="who">{faces}<span>{who}</span></div>{steps}
         <details><summary>{"ویرایش و حذف" if edit else "حذف"}</summary>{edit}
         <form method="post" action="{path}" class="acts"><button class="btn danger" name="do" value="delete">حذف تسک {ltr(f"#{tid}")}</button>
         </form></details></article>"""
@@ -382,7 +395,7 @@ async def add_task(request):
     form = await request.post()
     # what is typed in the text (#فوری @ali) still counts for fields left at their default
     fields = {k: v for k, v in read_fields(form, "/tasks").items()
-              if v is not None and not (k == "priority" and v == 3)}
+              if v and not (k == "priority" and v == 3)}
     tid = await request.app[BOT].create_task(request.app[CTX], PANEL, form.get("text", ""), **fields)
     raise back("/tasks", f"تسک #{tid} ساخته شد." if tid else "عنوان تسک خالیه.")
 
@@ -403,14 +416,19 @@ async def change_task(request):
         db.add_event(tid, 0, "حذف کرد 🗑")
         msg = "حذف شد (توی آرشیو می‌مونه)."
     elif action == "save" and task["status"] != "done":
-        new = read_fields(form, path, task["assignee_id"])
-        if new["assignee_id"] is None:
-            new["assignee_id"] = task["assignee_id"]
-        db.q_exec("UPDATE v2_tasks SET assignee_id = ?, priority = ?, due_date = ? WHERE id = ?",
-                  (new["assignee_id"], new["priority"], new["due_date"], tid))
-        if new["assignee_id"] != task["assignee_id"]:
-            db.add_event(tid, 0, f"سپرد به {db.get_user(new['assignee_id'])['name']}")
-            await bot.notify_assignee(ctx, tid, 0)
+        old = db.assignee_ids(tid)
+        new = read_fields(form, path, old)
+        chosen = new["assignee_ids"]
+        if old and not chosen:
+            chosen, msg = old, "حداقل یه مسئول لازمه؛ مسئول‌ها عوض نشدن. بقیه ثبت شد."
+        db.q_exec("UPDATE v2_tasks SET priority = ?, due_date = ? WHERE id = ?", (new["priority"], new["due_date"], tid))
+        for uid in chosen - old:
+            db.assign(tid, uid)
+            db.add_event(tid, 0, f"سپرد به {db.get_user(uid)['name']}")
+        for uid in old - chosen:
+            db.unassign(tid, uid)
+            db.add_event(tid, 0, f"از مسئول‌ها برداشت: {db.get_user(uid)['name']}")
+        await bot.notify_assignees(ctx, tid, chosen - old, 0)
         if (new["priority"], new["due_date"]) != (task["priority"], task["due_date"]):
             db.add_event(tid, 0, "اولویت/مهلت رو عوض کرد")
     else:

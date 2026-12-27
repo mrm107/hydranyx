@@ -60,6 +60,7 @@ main{padding:28px clamp(16px,3vw,40px) 48px;max-width:1360px;width:100%}
 /* rows */
 .row{display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--line);flex-wrap:wrap}
 .row:first-of-type{border-top:0}.grow{flex:1 1 180px;min-width:0;overflow-wrap:anywhere}.row .bar{width:110px}
+.rename{flex-basis:100%}.rename>summary{color:var(--muted);font-size:13px;font-weight:600}.rename .form{margin-top:10px}
 .tag-row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 
 /* forms */
@@ -67,6 +68,10 @@ form{margin:0}.form+.muted{margin-top:12px}.form .btn{min-height:42px}.form{disp
 label{display:grid;gap:4px;font-size:13px;font-weight:600;color:var(--muted);flex:1 1 150px;min-width:0}label.wide{flex-basis:100%}
 input,select,textarea{font:inherit;font-size:15px;color:var(--text);background:var(--raised);border:1px solid var(--line);
   border-radius:10px;padding:7px 12px;width:100%;min-height:42px}
+fieldset{border:1px solid var(--line);border-radius:10px;padding:4px 12px 8px;margin:0;display:flex;flex-wrap:wrap;gap:4px 16px;
+  flex:1 1 100%;min-width:0;max-height:180px;overflow:auto}legend{font-size:13px;font-weight:600;color:var(--muted);padding:0 4px}
+label.pick{display:flex;align-items:center;gap:6px;flex:none;color:var(--text);font-size:14px;cursor:pointer}
+label.pick input{width:18px;min-height:18px;height:18px;padding:0;accent-color:var(--brand)}
 textarea{min-height:96px;resize:vertical}
 button.btn,summary.btn{font:inherit;font-weight:600;font-size:14px;color:var(--text);background:var(--surface);border:1px solid var(--line);
   border-radius:10px;padding:6px 14px;min-height:38px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px}

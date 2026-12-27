@@ -101,28 +101,6 @@ def fmt_jdate(d):
     return fa(f"{jy}/{jm:02d}/{jd:02d}")
 
 
-def fmt_jdt(iso):
-    if not iso:
-        return ""
-    dt = to_local(iso)
-    return fmt_jdate(dt.date()) + fa(f" · {dt:%H:%M}")
-
-
-def fmt_duration(start_iso, end_iso):
-    secs = int((datetime.fromisoformat(end_iso) - datetime.fromisoformat(start_iso)).total_seconds())
-    d, rem = divmod(max(secs, 0), 86400)
-    h, rem = divmod(rem, 3600)
-    m = rem // 60
-    parts = []
-    if d:
-        parts.append(f"{d} روز")
-    if h:
-        parts.append(f"{h} ساعت")
-    if m and not d:
-        parts.append(f"{m} دقیقه")
-    return fa(" و ".join(parts) or "کمتر از یک دقیقه")
-
-
 def parse_date(text):
     """Accepts: امروز/فردا/پس‌فردا, +3, 3 روز, 1405/08/20, 08/20, 2026-11-20."""
     s = text.strip().translate(EN_DIGITS).replace("-", "/").replace(".", "/")
