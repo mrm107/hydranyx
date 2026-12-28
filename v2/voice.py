@@ -37,7 +37,8 @@ Do not run commands or use tools. Reply with a single JSON object and nothing el
  "priority": "urgent" | "high" | "medium" | "low",
  "due": "+N (N days from today)" | "Jalali date like 1405/10/25" | null,
  "assignees": [{"said": "the name as it was spoken", "ids": [numbers of matching team members]}],
- "checklist": ["only steps that were explicitly listed"]}
+ "checklist": ["only steps that were explicitly listed"],
+ "private": true only if the speaker says the task is personal/private (شخصی، خصوصی، فقط برای خودم), else false}
 
 Rules:
 - Never invent anything. Priority is "medium" and due is null unless the request says otherwise.
@@ -137,7 +138,7 @@ def _question(user, members, draft, text, has_audio):
             "due": fmt_jdate(parse_date(draft["due_date"])) if draft["due_date"] else None,
             "assignees": [{"said": names[i], "ids": [numbers[i]]} for i in draft["assignee_ids"] if i in numbers]
             + [{"said": p["said"], "ids": [numbers[i] for i in p["ids"] if i in numbers]} for p in draft["unresolved"]],
-            "checklist": draft["checklist"],
+            "checklist": draft["checklist"], "private": bool(draft.get("private")),
         }
         parts += ["This draft already exists. The request is a correction: return the whole draft with only "
                   "the requested changes.", json.dumps(current, ensure_ascii=False)]
@@ -211,6 +212,8 @@ def parse_answer(answer, members, old=None):
         "assignee_ids": chosen, "unresolved": unresolved,
         "checklist": [i for i in items if i][:cards.MAX_ITEMS],
         "transcript": old["transcript"] if old else transcript,
+        # a correction can't make a personal task public by accident; there is a button for that
+        "private": raw.get("private") is True or bool(old and old.get("private")),
     }
 
 

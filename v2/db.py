@@ -43,7 +43,8 @@ SCHEMA = """
         assignee_id INTEGER,  -- old single assignee, moved to v2_assignees
         created_at TEXT NOT NULL,
         started_at TEXT,
-        completed_at TEXT
+        completed_at TEXT,
+        private INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS v2_assignees (
         task_id INTEGER NOT NULL,
@@ -103,6 +104,7 @@ SCHEMA = """
 NEW_COLUMNS = [
     ("v2_users", "custom_name", "INTEGER NOT NULL DEFAULT 0"),  # 1 = set by an admin, Telegram must not overwrite it
     ("v2_files", "file_name", "TEXT"),
+    ("v2_tasks", "private", "INTEGER NOT NULL DEFAULT 0"),  # 1 = only its creator (and the web panel) sees it
 ]
 
 
@@ -374,6 +376,13 @@ def get_task(task_id):
     return q_one("SELECT * FROM v2_tasks WHERE id = ?", (task_id,))
 
 
+def purge_task(task_id):
+    """Remove every trace of a personal task; team tasks are only marked as deleted."""
+    for table in ("assignees", "checklist", "notes", "files", "events", "cards"):
+        q_exec(f"DELETE FROM v2_{table} WHERE task_id = ?", (task_id,))
+    q_exec("DELETE FROM v2_tasks WHERE id = ?", (task_id,))
+
+
 def assignees(task_id):
     return q_all("SELECT u.* FROM v2_assignees a JOIN v2_users u ON u.user_id = a.user_id "
                  "WHERE a.task_id = ? ORDER BY u.name, u.user_id", (task_id,))
@@ -442,10 +451,11 @@ COUNTS = """
 """
 
 
-def counts(user_id=None):
-    """Task counters of one person, or of the whole team."""
+def counts(user_id=None, personal=False):
+    """Task counters of one person, or of the whole team. personal = with the person's own
+    personal tasks; only for what that person sees."""
     params = {"today": today().isoformat(), "midnight": day_start_iso()}
-    where = ""
+    where = "WHERE private = 0" if not personal else "WHERE 1 = 1"
     if user_id is not None:
-        where, params["uid"] = "WHERE id IN (SELECT task_id FROM v2_assignees WHERE user_id = :uid)", user_id
+        where, params["uid"] = f"{where} AND id IN (SELECT task_id FROM v2_assignees WHERE user_id = :uid)", user_id
     return q_one(f"SELECT {COUNTS} FROM v2_tasks {where}", params)

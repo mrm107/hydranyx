@@ -531,6 +531,90 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                                                  {"said": "ن" * 99, "ids": []}] * 99}), members)
         self.assertLess(visible_len(cards.draft_view(1, big, db.get_user(1))[0]), 4096)
 
+    async def test_personal_tasks_stay_private(self):
+        await self.setup_groups()
+        menu = (await self.app.bot.send_message(2, "menu")).message_id
+        before = {k for k in self.tg.messages if k[0] in (TEAM, LOG)}
+        # three ways to write one: the button, the tag in private chat, the tag in the group
+        await self.press(2, "m:newp", mid=menu)
+        await self.say(2, "Secret one @sara #امروز")
+        await self.say(2, "/new Secret two #شخصی")
+        await self.make("Secret three\nabout #شخصی things", uid=2)
+        found = db.q_all("SELECT * FROM v2_tasks ORDER BY id")
+        self.assertEqual([(t["private"], db.assignee_ids(t["id"])) for t in found], [(1, {2})] * 3)
+        self.assertEqual(found[1]["title"], "Secret two")
+        tid = found[0]["id"]
+        self.assertIn("🔒 شخصی", self.tg.messages[(2, menu)]["text"])
+        self.assertTrue(any("Secret three" in t for t in self.tg.texts(2)))
+        await bot.sync_all(self.app.bot, "'todo','doing'")
+        self.assertEqual({k for k in self.tg.messages if k[0] in (TEAM, LOG)}, before)
+        self.assertFalse(any("Secret" in t for chat in (1, 3) for t in self.tg.texts(chat)))
+        # not even an admin can open or change it, and no number gives it away
+        for uid in (1, 3):
+            for action in ("open", "full", "note", "done", "setpri", "delyes", "setasg"):
+                self.assertIn("حذف شده", await self.press(uid, f"t:{action}:{tid}:1"))
+            await self.say(uid, f"/start t{tid}")
+            self.assertNotIn("Secret", self.tg.texts(uid)[-1])
+            for name in (*cards.LISTS, "u2"):
+                self.assertNotIn("Secret", str(cards.list_view(name, 0, db.get_user(uid))[1]))
+        self.assertEqual((db.counts()["todo"], db.counts(2)["todo"], db.counts(2, personal=True)["todo"]), (0, 0, 3))
+        self.assertNotIn("Ali", cards.team_report())
+        # the owner works with it as usual, except for giving it to somebody
+        self.assertIn("Secret one", str(cards.list_view("mine", 0, db.get_user(2))[1]))
+        self.assertNotIn("t:asg", str(cards.edit_kb(found[0], db.get_user(2)).to_json()))
+        await self.press(2, f"t:setasg:{tid}:3", mid=menu)
+        self.assertEqual(db.assignee_ids(tid), {2})
+        await bot.evening_job(self.app)
+        self.assertTrue(any("جمع‌بندی" in t for t in self.tg.texts(2)))
+        await self.press(2, f"t:done:{tid}", mid=menu)
+        self.assertEqual(db.get_task(tid)["status"], "done")
+        # the web panel shows it, read-only
+        async with TestClient(TestServer(web.build(self.app, bot))) as client:
+            site = str(client.make_url("")).rstrip("/")
+            await client.post("/login", data={"password": "correct horse battery"}, headers={"Origin": site})
+            self.assertIn("Secret one", await (await client.get("/tasks?f=personal")).text())
+            for tab in ("board", "todo", "done", "free", "overdue"):
+                self.assertNotIn("Secret", await (await client.get(f"/tasks?f={tab}")).text())
+            await client.post(f"/tasks/{tid}", data={"do": "delete"}, headers={"Origin": site})
+            self.assertEqual(db.get_task(tid)["status"], "done")
+            await client.post("/tasks", data={"text": "x #شخصی", "priority": "3"}, headers={"Origin": site})
+            self.assertEqual(db.q_one("SELECT COUNT(*) AS n FROM v2_tasks")["n"], 3)
+        await self.press(2, f"t:delyes:{tid}", mid=menu)
+        self.assertIsNone(db.get_task(tid))
+        self.assertIsNone(db.q_one("SELECT * FROM v2_events WHERE task_id = ?", (tid,)))
+        self.assertIn("سلام", self.tg.messages[(2, menu)]["text"])
+
+    async def test_personal_task_by_voice(self):
+        await self.setup_groups()
+        ai = await self.ai_server()
+        before = {k for k in self.tg.messages if k[0] in (TEAM, LOG)}
+        ai.answers = [{"title": "Secret", "private": True, "assignees": [{"said": "رضا", "ids": []}]},
+                      {"title": "Secret 2", "private": False}]
+        await self.say(2, None, voice=self.VOICE)
+        mid, did = self.newest(2), db.q_one("SELECT id FROM v2_drafts")["id"]
+        shown = self.tg.messages[(2, mid)]
+        self.assertIn("🔒", shown["text"])
+        await self.press(2, f"v:fix:{did}", mid=mid)
+        await self.say(2, "عنوانش رو عوض کن")
+        self.assertTrue(db.get_draft(did, 2)["private"])  # a correction doesn't publish it
+        for private in (False, True):
+            await self.press(2, f"v:priv:{did}", mid=mid)
+            self.assertEqual(db.get_draft(did, 2)["private"], private)
+        await self.press(2, f"v:make:{did}", mid=mid)
+        task = db.q_one("SELECT * FROM v2_tasks")
+        self.assertEqual((task["title"], task["private"], db.assignee_ids(task["id"])), ("Secret 2", 1, {2}))
+        # the personal button counts even if the AI doesn't notice, and survives an error
+        ai.answers = [502, {"title": "Secret 3"}]
+        await self.press(2, "m:newp", mid=mid)
+        await self.say(2, None, voice=self.VOICE)
+        kb = str(self.tg.messages[(2, self.newest(2))]["kb"])
+        self.assertIn("v:retry:1", kb)
+        self.assertIn("m:makep", kb)
+        await self.press(2, "m:newp")
+        await self.say(2, None, voice=self.VOICE)
+        self.assertTrue(db.get_draft(db.q_one("SELECT id FROM v2_drafts")["id"], 2)["private"])
+        self.assertEqual({k for k in self.tg.messages if k[0] in (TEAM, LOG)}, before)
+
     def last_kb(self, chat):
         return str([m["kb"] for (c, _), m in self.tg.messages.items() if c == chat][-1])
 

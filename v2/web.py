@@ -33,7 +33,10 @@ SESSIONS = web.AppKey("sessions", dict)
 LOGIN_LOCK = web.AppKey("login_lock", asyncio.Lock)
 _runner = None
 
-FILTERS = {"board": "برد", "overdue": "عقب‌افتاده", "free": "بدون مسئول", "todo": "Todo", "doing": "Doing", "done": "Done"}
+FILTERS = {"board": "برد", "overdue": "عقب‌افتاده", "free": "بدون مسئول", "todo": "Todo", "doing": "Doing", "done": "Done",
+           "personal": "🔒 شخصی"}
+# users' own tasks: shown here only, read-only, and counted nowhere else
+PERSONAL = ("", "private = 1 AND status <> 'deleted'", "creator_id, status DESC, priority, id")
 STAGES = {"todo": "Todo", "doing": "Doing", "done": "Done"}
 STEPS = {"todo": [("start", "شروع"), ("done", "انجام شد")],
          "doing": [("done", "انجام شد"), ("back", "برگشت به Todo")], "done": [("reopen", "بازگشایی")]}
@@ -338,20 +341,23 @@ def task_card(task, name):
     tags = f'<span class="badge pri p{task["priority"]}">{cards.PRIORITIES[task["priority"]][1]}</span>{due_badge(task)}'
     if name not in ("board", *STAGES):
         tags += f'<span class="badge {status}">{STAGES[status]}</span>'
+    if task["private"]:
+        tags += '<span class="badge">🔒 شخصی</span>'
     steps = "".join(f'<button class="btn {"main" if i == 0 and status != "done" else ""}" name="do" value="{action}">{text}</button>'
-                    for i, (action, text) in enumerate(STEPS[status])) if db.assignee_ids(tid) else ""
+                    for i, (action, text) in enumerate(STEPS[status])) if db.assignee_ids(tid) and not task["private"] else ""
     steps = f'<form method="post" action="{path}" class="acts">{steps}</form>' if steps else ""
     edit = f"""<form method="post" action="{path}" class="form">{task_fields(task)}
         <button class="btn main" name="do" value="save">ذخیره</button></form>""" if status != "done" else ""
     desc = f'<p class="muted desc">{cards.rich(task["description"][:400])}</p>' if task["description"] else ""
     who = cards.people(task) or "بدون مسئول"
     faces = "".join(avatar(u["user_id"], small=True) for u in db.assignees(tid)) or avatar(None, small=True)
+    tools = "" if task["private"] else f"""<details><summary>{"ویرایش و حذف" if edit else "حذف"}</summary>{edit}
+        <form method="post" action="{path}" class="acts"><button class="btn danger" name="do" value="delete">حذف تسک {ltr(f"#{tid}")}</button>
+        </form></details>"""
     return f"""<article class="task {"closed" if status == "done" else ""}"><div class="tag-row">{tags}
         <span class="muted num">{ltr(f"#{tid}")}</span></div><h3>{e(task["title"])}</h3>{desc}
         <div class="who">{faces}<span>{who}</span></div>{steps}
-        <details><summary>{"ویرایش و حذف" if edit else "حذف"}</summary>{edit}
-        <form method="post" action="{path}" class="acts"><button class="btn danger" name="do" value="delete">حذف تسک {ltr(f"#{tid}")}</button>
-        </form></details></article>"""
+        {tools}</article>"""
 
 
 async def tasks(request):
@@ -361,7 +367,7 @@ async def tasks(request):
     number = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 6 else 0
 
     def find(key, limit, offset=0):
-        _, where, order = cards.LISTS[key]
+        _, where, order = PERSONAL if key == "personal" else cards.LISTS[key]
         return db.q_all(f"SELECT * FROM v2_tasks WHERE {where} ORDER BY {order} LIMIT {limit} OFFSET {offset}",
                         {"today": today().isoformat()})
 
@@ -370,7 +376,7 @@ async def tasks(request):
     if name == "board":
         content = ""
         for key, label in STAGES.items():
-            total = db.q_one(f"SELECT COUNT(*) AS n FROM v2_tasks WHERE status = '{key}'")["n"]
+            total = db.q_one(f"SELECT COUNT(*) AS n FROM v2_tasks WHERE status = '{key}' AND {cards.SHARED}")["n"]
             found = find(key, BOARD_LIMIT)
             more = f'<a class="empty" href="/tasks?f={key}">دیدن همه {fa(total)} تسک</a>' if total > len(found) else ""
             content += f"""<section class="col"><header><h2>{label}</h2><span class="badge {key}">{fa(total)}</span></header>
@@ -393,6 +399,8 @@ async def tasks(request):
 
 async def add_task(request):
     form = await request.post()
+    if cards.PRIVATE_TAGS & {tag.lower() for tag in cards.HASHTAG_RE.findall(form.get("text", ""))}:
+        raise back("/tasks", "تسک شخصی رو فقط خود کاربر توی pv بات می‌تونه بسازه.")
     # what is typed in the text (#فوری @ali) still counts for fields left at their default
     fields = {k: v for k, v in read_fields(form, "/tasks").items()
               if v and not (k == "priority" and v == 3)}
@@ -407,6 +415,8 @@ async def change_task(request):
     path = f"/tasks?f={name if name in FILTERS else 'board'}"
     if not task or task["status"] == "deleted":
         raise back(path, "این تسک حذف شده.")
+    if task["private"]:
+        raise back(path, "تسک شخصی اینجا فقط قابل دیدنه؛ صاحبش توی pv مدیریتش می‌کنه.")
     tid, msg = task["id"], "ثبت شد."
     if action in bot.TRANSITIONS:
         if not await bot.transition(ctx.bot, task, action, 0):

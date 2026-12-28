@@ -72,6 +72,7 @@ HELP = f"""🤖 <b>تسک منیجر تیم</b>
 • مسئول: @username یا #اسم (فاصله = _ مثل #علی_رضایی)؛ چند نفر هم میشه
 • خط اول عنوان، خط‌های بعدی توضیحات، خط‌هایی که با - شروع بشن چک‌لیست
 • توی توضیحات هم #اسم لینک اون نفر میشه و #فوری یا #فردا حساب میشن
+• 🔒 #شخصی = تسک شخصی: فقط خودت توی بات می‌بینیش و توی گروه‌ها نمیره (مدیر پنل وب هم می‌بیندش)
 • عکس و فایل با کپشن هم قبوله؛ عکس‌ها توی خود کارت نشون داده میشن{VOICE_HELP}
 
 <b>🔁 روند</b>: 📋 Todo ← 🔄 Doing ← ✅ Done
@@ -185,6 +186,8 @@ async def sync_task(bot, task_id, skip=None):
     """Make every copy of the card match the database. skip = private message already up to date."""
     async with _locks[task_id]:
         task = db.get_task(task_id)
+        if not task:  # a personal task that was deleted
+            return
 
         async def archive():
             chat_id = db.get_setting("log_chat")
@@ -217,7 +220,7 @@ async def sync_task(bot, task_id, skip=None):
                 await edit_card(bot, card["chat_id"], card["message_id"],
                                 *cards.card_view(task, cards.private_kb(task, user)))
 
-        steps = [("archive", archive), ("team", team)]
+        steps = [] if task["private"] else [("archive", archive), ("team", team)]
         steps += [(card["kind"], partial(private, card)) for card in db.private_cards(task_id)]
         for name, step in steps:  # one failing chat must not block the others
             try:
@@ -283,16 +286,23 @@ def task_text(message):
 
 async def create_task(context, user, text, media=None, mentioned=(), **overrides):
     data = cards.parse_quick_add(text) if text.strip() else {
-        "title": "", "description": None, "priority": 3, "due_date": None, "assignee_ids": [], "checklist": []}
+        "title": "", "description": None, "priority": 3, "due_date": None, "assignee_ids": [], "checklist": [],
+        "private": False}
     data.update(overrides)
     title = data["title"] or (media and "📎 تسک با پیوست")
     if not title:
         return None
+    if data["private"]:
+        others = {*data["assignee_ids"], *mentioned} - {user["user_id"]}
+        data["assignee_ids"], mentioned = [user["user_id"]], ()
+        if others:
+            await dm(context.bot, user["user_id"], f"🔒 تسک «{esc(title)}» شخصیه؛ کسایی که اسم بردی مسئولش نشدن.")
     with db.db() as conn:
         task_id = conn.execute(
-            """INSERT INTO v2_tasks (title, description, priority, due_date, creator_id, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (title, data["description"], data["priority"], data["due_date"], user["user_id"], now_iso()),
+            """INSERT INTO v2_tasks (title, description, priority, due_date, creator_id, created_at, private)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (title, data["description"], data["priority"], data["due_date"], user["user_id"], now_iso(),
+             int(data["private"])),
         ).lastrowid
         conn.executemany("INSERT INTO v2_checklist (task_id, text) VALUES (?, ?)",
                          [(task_id, item) for item in data["checklist"]])
@@ -309,6 +319,13 @@ async def create_task(context, user, text, media=None, mentioned=(), **overrides
                  "باید توی پنل کاربر فعال باشن و یک بار به بات پیام داده باشن.")
     schedule_sync(context, task_id)
     return task_id
+
+
+async def show_if_private(context, task_id, user):
+    """A personal task written in the group leaves nothing there, so its card goes to the private chat."""
+    task = db.get_task(task_id)
+    if task["private"]:
+        await dm(context.bot, user["user_id"], *cards.wizard_view(task, user))
 
 
 def add_file(task_id, media):
@@ -374,11 +391,17 @@ NEW_PROMPT = ("➕ <b>تسک جدید</b>\nعنوانش رو بنویس و بف�
               + ("\n\n🎙 یا همه رو توی یه ویس بگو." if voice.enabled() else ""))
 
 
+PRIVATE_PROMPT = ("🔒 <b>تسک شخصی</b>\nعنوانش رو بنویس و بفرست (عکس و فایل هم میشه).\n"
+                  "توی گروه‌ها نمیره و بقیه کاربرها نمی‌بیننش؛ فقط خودت و مدیر پنل وب."
+                  + ("\n\n🎙 یا توی یه ویس بگو." if voice.enabled() else ""))
+NEW_ACTIONS = ("new", "newp")  # newp = a personal one
+
+
 def prompt_view(action, task=None, error=""):
     """The question that temporarily replaces a card or the menu, with a cancel button."""
     error = f"❌ {error}\n\n" if error else ""
-    if action == "new":
-        return error + NEW_PROMPT, cards.kb([[cards.B("✖️ انصراف", callback_data="m:home")]])
+    if action in NEW_ACTIONS:
+        return error + (PRIVATE_PROMPT if action == "newp" else NEW_PROMPT), cards.kb([[cards.B("✖️ انصراف", callback_data="m:home")]])
     return (f"{error}{PROMPTS[action]}\n\n<code>#{task['id']}</code> {esc(task['title'])}",
             cards.kb([[cards.b("✖️ انصراف", "open", task["id"])]]))
 
@@ -416,7 +439,7 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user:
         await q.answer("⛔️ تو جزو کاربرهای تعریف‌شده نیستی. توی pv به بات /start بده.", show_alert=True)
         return
-    if not task or task["status"] == "deleted":
+    if not task or task["status"] == "deleted" or not cards.can_see(task, user):
         await q.answer("این تسک حذف شده.", show_alert=True)
         return
 
@@ -582,6 +605,10 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ---- deleting (creator or admin; the archive keeps the card) ----
     elif action == "del":
         await show_markup(cards.kb([[cards.b("🗑 بله، حذف شود", "delyes", tid), cards.b("« نه", "open", tid)]]))
+    elif action == "delyes" and task["private"]:
+        db.purge_task(tid)
+        await q.answer("🗑 برای همیشه حذف شد")
+        await edit_card(context.bot, q.message.chat_id, q.message.message_id, *cards.home_view(user), menu=True)
     elif action == "delyes":
         db.q_exec("UPDATE v2_tasks SET status = 'deleted' WHERE id = ?", (tid,))
         db.add_event(tid, user["user_id"], "حذف کرد 🗑")
@@ -592,6 +619,11 @@ async def on_task_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ================================================================ messages ====
+
+def personal(action):
+    """create_task arguments for the "personal task" buttons; otherwise a #شخصی in the text decides."""
+    return {"private": True} if action in ("newp", "makep") else {}
+
 
 async def apply_state(update, context, user, state):
     """Private message that answers a prompt. The prompt turns into the result and the answer
@@ -619,11 +651,11 @@ async def apply_state(update, context, user, state):
         db.clear_state(uid)
         await finish(user_view(db.get_user(tid)) if not problem else users_view())
         return
-    if action == "new":
+    if action in NEW_ACTIONS:
         text, mentioned = task_text(message)
-        new_id = await create_task(context, user, text, media, mentioned)
+        new_id = await create_task(context, user, text, media, mentioned, **personal(action))
         if not new_id:
-            await finish(prompt_view("new", error="عنوان تسک خالیه."))
+            await finish(prompt_view(action, error="عنوان تسک خالیه."))
             return
         db.clear_state(uid)
         remember_album(context, message, new_id)
@@ -685,18 +717,19 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if state and state["action"] == "vfix":
         await correct_draft(context, message, user, state)
         return
-    if message.voice and voice.enabled() and (not state or state["action"] == "new"):
+    if message.voice and voice.enabled() and (not state or state["action"] in NEW_ACTIONS):
         db.clear_state(user["user_id"])
         if state and state["message_id"]:  # the "new task" question is answered by the preview
             await remove_card(context.bot, message.chat_id, state["message_id"], "⬇️")
         sent = await message.reply_text(LISTENING, reply_to_message_id=message.message_id)
-        context.application.create_task(draft_from_voice(context, user, message, sent.message_id))
+        context.application.create_task(draft_from_voice(
+            context, user, message, sent.message_id, private=bool(state and state["action"] == "newp")))
         return
     if state:
         await apply_state(update, context, user, state)
         return
     await message.reply_text("این رو به عنوان تسک بسازم؟", reply_to_message_id=message.message_id, reply_markup=cards.kb([
-        [cards.B("➕ آره، بسازش", callback_data="m:make"), cards.B("نه، منو", callback_data="m:home")]]))
+        [cards.B("➕ آره، بسازش", callback_data="m:make"), cards.B("🔒 شخصی", callback_data="m:makep")], [cards.B("نه، منو", callback_data="m:home")]]))
 
 
 # ---- tasks from voice messages: preview first, created only by the "create" button ----
@@ -716,15 +749,17 @@ async def download_voice(context, message):
         raise voice.VoiceError("ویس رو نتونستم از تلگرام بگیرم.") from exc
 
 
-async def draft_from_voice(context, user, message, shown_id):
+async def draft_from_voice(context, user, message, shown_id, private=False):
     """Runs in the background: the AI may need a minute and other people must not wait for it."""
     try:
         draft = await voice.make_draft(user, await download_voice(context, message), message.caption or "")
     except voice.VoiceError as exc:
         view = f"❌ {esc(exc)}", cards.kb([
-            [cards.B("🔁 دوباره", callback_data="v:retry:0")],
-            [cards.B("📎 تسک با خود ویس", callback_data="m:make"), cards.B("« منو", callback_data="m:home")]])
+            [cards.B("🔁 دوباره", callback_data=f"v:retry:{int(private)}")],
+            [cards.B("📎 تسک با خود ویس", callback_data="m:makep" if private else "m:make"),
+             cards.B("« منو", callback_data="m:home")]])
     else:
+        draft["private"] = draft["private"] or private
         view = cards.draft_view(db.add_draft(user["user_id"], draft), draft, user)
     await edit_card(context.bot, message.chat_id, shown_id, *view)
 
@@ -782,7 +817,7 @@ async def on_draft_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await q.answer()
         await show(LISTENING)
-        context.application.create_task(draft_from_voice(context, user, source, q.message.message_id))
+        context.application.create_task(draft_from_voice(context, user, source, q.message.message_id, draft_id == 1))
         return
     draft = db.get_draft(draft_id, uid)
     if not draft:
@@ -792,14 +827,15 @@ async def on_draft_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state and state["action"] == "vfix" and state["task_id"] == draft_id:
         db.clear_state(uid)
 
-    if action == "make" and not draft["unresolved"]:
+    private = bool(draft.get("private"))
+    if action == "make" and (private or not draft["unresolved"]):
         if not db.drop_draft(draft_id, uid):
             return
         await q.answer("✅ ساخته شد")
         task_id = await create_task(
             context, user, "", title=draft["title"], description=draft["description"], priority=draft["priority"],
             due_date=draft["due_date"], checklist=draft["checklist"],
-            assignee_ids=[i for i in draft["assignee_ids"] if db.active_user(i)])
+            assignee_ids=[] if private else [i for i in draft["assignee_ids"] if db.active_user(i)], private=private)
         await show(*cards.wizard_view(db.get_task(task_id), user))  # asks for a missing assignee or deadline
         if source:
             await delete_quietly(source)
@@ -820,6 +856,9 @@ async def on_draft_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             draft["unresolved"].pop(0)
             if chosen and chosen not in draft["assignee_ids"]:
                 draft["assignee_ids"].append(chosen)
+            db.save_draft(draft_id, draft)
+        elif action == "priv":
+            draft["private"] = not private
             db.save_draft(draft_id, draft)
         await q.answer()
         await show(*cards.draft_view(draft_id, draft, user))
@@ -860,6 +899,7 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if task_id is None:
                 await message.reply_text("عنوان تسک خالیه.")
                 return
+            await show_if_private(context, task_id, user)
         remember_album(context, message, task_id)
     else:
         schedule_sync(context, task_id)
@@ -1079,7 +1119,7 @@ async def start_command(update, context, user):
     arg = context.args[0] if context.args else ""
     if arg[:1] == "t" and arg[1:].isdigit():  # deep link from a team card
         task = db.get_task(int(arg[1:]))
-        if task:
+        if task and cards.can_see(task, user):
             await send_card(context.bot, message.chat_id, *cards.card_view(task, cards.private_kb(task, user)))
             return
     text, markup = cards.home_view(user)
@@ -1129,6 +1169,7 @@ async def new_command(update, context, user):
         await send_card(context.bot, chat.id, *cards.wizard_view(db.get_task(task_id), user))
         await delete_quietly(message)
     else:
+        await show_if_private(context, task_id, user)
         await delete_quietly(message)
 
 
@@ -1247,18 +1288,20 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _, action, *rest = q.data.split(":")
     db.clear_state(user["user_id"])
     media = None
-    if action == "make":  # "yes, make it a task" under a plain message
+    if action in ("make", "makep"):  # "yes, make it a task" under a plain message
         source = q.message.reply_to_message
         text, mentioned = task_text(source) if source else ("", [])
-        task_id = source and await create_task(context, user, text, extract_media(source), mentioned)
+        task_id = source and await create_task(context, user, text, extract_media(source), mentioned,
+                                                      **personal(action))
         if task_id:
             text, markup, media = cards.wizard_view(db.get_task(task_id), user)
         else:
-            text, markup = prompt_view("new", error="اون پیام پیدا نشد؛ دوباره بفرستش.")
-            db.set_state(user["user_id"], "new", message_id=q.message.message_id)
-    elif action == "new":
-        text, markup = prompt_view("new")
-        db.set_state(user["user_id"], "new", message_id=q.message.message_id)
+            again = "newp" if action == "makep" else "new"
+            text, markup = prompt_view(again, error="اون پیام پیدا نشد؛ دوباره بفرستش.")
+            db.set_state(user["user_id"], again, message_id=q.message.message_id)
+    elif action in NEW_ACTIONS:
+        text, markup = prompt_view(action)
+        db.set_state(user["user_id"], action, message_id=q.message.message_id)
     elif action == "all":
         text, markup = cards.all_view()
     elif action == "list" and (rest[0] in cards.LISTS or (rest[0][:1] == "u" and rest[0][1:].isdigit())):
@@ -1293,7 +1336,7 @@ async def send_digest(bot):
 
 async def send_reminders(bot, greeting):
     for user in db.active_users():
-        c = db.counts(user["user_id"])
+        c = db.counts(user["user_id"], personal=True)
         if c["todo"] or c["doing"] or c["done_today"]:
             await dm(bot, user["user_id"], cards.personal_report(user, greeting),
                      cards.kb([[cards.B("🙋 تسک‌های من", callback_data="m:list:mine:0")]]))
@@ -1353,8 +1396,8 @@ def add_handlers(app):
     }.items():
         app.add_handler(CommandHandler(names, fn, filters=new_only))
     app.add_handler(CallbackQueryHandler(on_task_button, pattern=r"^t:\w+:\d+(:\w+)?$"))
-    app.add_handler(CallbackQueryHandler(on_menu_button, pattern=r"^m:(home|new|make|all|team|list:\w+:\d+)$"))
-    app.add_handler(CallbackQueryHandler(on_draft_button, pattern=r"^v:(retry|make|fix|cancel|open|pick):\d+(:\d+)?$"))
+    app.add_handler(CallbackQueryHandler(on_menu_button, pattern=r"^m:(home|newp?|makep?|all|team|list:\w+:\d+)$"))
+    app.add_handler(CallbackQueryHandler(on_draft_button, pattern=r"^v:(retry|make|fix|cancel|open|pick|priv):\d+(:\d+)?$"))
     app.add_handler(CallbackQueryHandler(on_user_button, pattern=r"^u:(list|panel|digest|sync|(view|member|admin|block|rename):\d+)$"))
     content = new_only & ~filters.COMMAND & (
         filters.TEXT | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.Document.ALL
