@@ -10,6 +10,8 @@ services:
       DIGEST_TIME: ${DIGEST_TIME:-09:00}
       EVENING_TIME: ${EVENING_TIME:-18:00}
       DATABASE_URL: ${DATABASE_URL:-}
+      AI_API_URL: ${AI_API_URL:-}
+      AI_API_TOKEN: ${AI_API_TOKEN:-}
     # Only this machine can open the panel; put a domain with HTTPS in front of it
     ports:
       - "127.0.0.1:${PANEL_PORT:-8080}:8080"

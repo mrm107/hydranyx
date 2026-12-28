@@ -278,6 +278,47 @@ def wizard_view(task, user, assigning=False):
     return text, markup, media
 
 
+def draft_view(draft_id, draft, user, error=""):
+    """Preview of a task made from a voice message. Unclear names are asked first, one at a time."""
+    def button(label, action, *args):
+        return B(label, callback_data=":".join(["v", action, str(draft_id), *map(str, args)]))
+
+    icon, name = PRIORITIES[draft["priority"]]
+    lines = [f"❌ {esc(error)}", ""] if error else []
+    lines += ["🎙 <b>پیش‌نمایش تسک</b> (هنوز ساخته نشده)", SEP, f"<b>{esc(draft['title'])}</b>"]
+    if draft["description"]:
+        lines += ["", esc(draft["description"])]
+    lines += [f"⬜ {esc(item)}" for item in draft["checklist"][:10]]
+    if len(draft["checklist"]) > 10:
+        lines.append(f"… و {fa(len(draft['checklist']) - 10)} آیتم دیگه")
+    lines += ["", f"{icon} اولویت: {name}"]
+    if draft["due_date"]:
+        due = date.fromisoformat(draft["due_date"])
+        days = (due - today()).days
+        when = {0: "امروز", 1: "فردا"}.get(days, f"{fa(days)} روز دیگه" if days > 0 else "⚠️ گذشته")
+        lines.append(f"📅 مهلت: {fmt_jdate(due)} ({when})")
+    elif draft["bad_due"]:
+        lines.append(f"📅 مهلت: ⚠️ «{esc(draft['bad_due'])}» رو نفهمیدم")
+    else:
+        lines.append("📅 مهلت: —")
+    lines.append("👤 مسئول: " + ("، ".join(person(uid) for uid in draft["assignee_ids"]) or "—"))
+    if draft["transcript"]:
+        lines += ["", f"🗣 <i>{esc(draft['transcript'])}</i>"]
+
+    rows, last = [], [button("✏️ اصلاح", "fix"), button("✖️ انصراف", "cancel")]
+    if draft["unresolved"]:
+        asked = draft["unresolved"][0]
+        options = [u for u in db.active_users() if u["user_id"] in asked["ids"]]
+        question = "کدومه؟" if options else "رو بین کاربرها پیدا نکردم. کیه؟"
+        lines += ["", f"👇 <b>«{esc(asked['said'])}» {question}</b>"]
+        buttons = [button("🙋 خودم" if u["user_id"] == user["user_id"] else u["name"][:24], "pick", u["user_id"])
+                   for u in options or db.active_users()[:90]]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)] + [[button("⏭ بدون این نفر", "pick", 0)]]
+    else:
+        rows = [[button("✅ بساز", "make")]]
+    return "\n".join(lines), kb(rows + [last])
+
+
 def checklist_kb(task):
     t = task["id"]
     items = db.q_all("SELECT * FROM v2_checklist WHERE task_id = ? ORDER BY id", (t,))

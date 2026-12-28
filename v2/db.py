@@ -3,11 +3,12 @@
 All tables are prefixed with v2_, so sharing a database with v1 is safe.
 """
 
+import json
 import logging
 import os
 import re
 import sqlite3
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
 from util import LOCAL_TZ, now_iso, today
@@ -89,6 +90,12 @@ SCHEMA = """
         action TEXT NOT NULL,
         task_id INTEGER,
         message_id INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS v2_drafts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        data TEXT NOT NULL,
+        created_at TEXT NOT NULL
     )
 """
 
@@ -107,7 +114,7 @@ def _pg_type(ddl):
 # ---- PostgreSQL ---------------------------------------------------------------
 
 _pg = None
-_ID_TABLES = {"v2_tasks", "v2_checklist", "v2_notes", "v2_files", "v2_events"}
+_ID_TABLES = {"v2_tasks", "v2_checklist", "v2_notes", "v2_files", "v2_events", "v2_drafts"}
 _INSERT_RE = re.compile(r"^\s*INSERT\s+(OR\s+IGNORE\s+)?INTO\s+(\w+)", re.IGNORECASE)
 _pg_cache = {}
 
@@ -281,6 +288,33 @@ def get_state(user_id):
 
 def clear_state(user_id):
     q_exec("DELETE FROM v2_prompts WHERE user_id = ?", (user_id,))
+
+
+# ---- drafts (tasks waiting for confirmation) ------------------------------------------
+
+def add_draft(user_id, data):
+    with db() as conn:
+        return conn.execute("INSERT INTO v2_drafts (user_id, data, created_at) VALUES (?, ?, ?)",
+                            (user_id, json.dumps(data, ensure_ascii=False), now_iso())).lastrowid
+
+
+def get_draft(draft_id, user_id):
+    row = q_one("SELECT data FROM v2_drafts WHERE id = ? AND user_id = ?", (draft_id, user_id))
+    return json.loads(row["data"]) if row else None
+
+
+def save_draft(draft_id, data):
+    q_exec("UPDATE v2_drafts SET data = ? WHERE id = ?", (json.dumps(data, ensure_ascii=False), draft_id))
+
+
+def drop_draft(draft_id, user_id):
+    """False if it was already gone, so pressing "create" twice makes one task."""
+    return q_exec("DELETE FROM v2_drafts WHERE id = ? AND user_id = ?", (draft_id, user_id)) > 0
+
+
+def drop_old_drafts(days=7):
+    q_exec("DELETE FROM v2_drafts WHERE created_at < ?",
+           ((datetime.now(timezone.utc) - timedelta(days=days)).isoformat(),))
 
 
 # ---- users ------------------------------------------------------------------------

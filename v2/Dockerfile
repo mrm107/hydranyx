@@ -17,7 +17,7 @@ RUN for idx in $PIP_INDEXES; do \
     done; \
     echo "!!! all PyPI mirrors failed"; exit 1
 
-COPY bot.py cards.py db.py util.py web.py ./
+COPY bot.py cards.py db.py util.py voice.py web.py ./
 COPY static ./static
 
 # Reachable from outside the container; publish it through a domain with HTTPS

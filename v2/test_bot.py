@@ -10,6 +10,7 @@ from datetime import timedelta
 _tmp = tempfile.TemporaryDirectory()
 os.environ.update(TASK_BOT_DB=os.path.join(_tmp.name, "t.sqlite3"), ADMIN_IDS="1", BOT_TOKEN="1:x", PANEL_PASSWORD="correct horse battery", DATABASE_URL=os.environ.get("TEST_DATABASE_URL", ""))
 
+from aiohttp import web as aioweb  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 from yarl import URL  # noqa: E402
 from telegram import Update  # noqa: E402
@@ -19,6 +20,7 @@ from telegram.request import BaseRequest  # noqa: E402
 import bot  # noqa: E402
 import cards  # noqa: E402
 import db  # noqa: E402
+import voice  # noqa: E402
 import web  # noqa: E402
 from util import fmt_jdate, today, visible_len  # noqa: E402
 
@@ -52,6 +54,8 @@ class FakeTelegram(BaseRequest):
 
     async def do_request(self, url, method, request_data=None, **kw):
         name = url.rsplit("/", 1)[1]
+        if "/file/" in url:
+            return 200, b"OggS-voice"
         p = dict(request_data.parameters) if request_data else {}
         self.calls.append((name, p))
         code, body = self.answer(name, p)
@@ -62,6 +66,8 @@ class FakeTelegram(BaseRequest):
         chat, mid = p.get("chat_id"), p.get("message_id")
         if name == "getMe":
             return 200, {"id": 1000, "is_bot": True, "first_name": "b", "username": "tbot"}
+        if name == "getFile":
+            return 200, {"file_id": p["file_id"], "file_unique_id": "u", "file_path": "voice/1.oga"}
         if name == "getChat":
             if chat in self.lost:
                 return 400, "Bad Request: chat not found"
@@ -120,7 +126,7 @@ class FakeTelegram(BaseRequest):
 class BotTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         db.init_db()
-        for t in "settings users tasks assignees checklist notes files events cards prompts".split():
+        for t in "settings users tasks assignees checklist notes files events cards prompts drafts".split():
             db.q_exec(f"DELETE FROM v2_{t}")
         bot.prepare_db()
         for uid, name in ((2, "Ali"), (3, "Sara")):
@@ -402,6 +408,128 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(idea["title"], "plain idea")
         await self.press(1, f"t:wasg:{idea['id']}:none", mid=menu)
         self.assertNotIn("👇", chat()[menu]["text"])
+
+    async def ai_server(self):
+        """A stand-in for the server in docs/API.md. Put its next answers in ai.answers (an int = HTTP error)."""
+        ai = type("AI", (), {"answers": [], "asked": [], "deleted": []})()
+
+        async def chat(request):
+            self.assertEqual(request.headers["Authorization"], "Bearer secret")
+            form = await request.post()
+            audio = form.get("audio")
+            ai.asked.append((form["message"], audio and (audio.filename, audio.file.read())))
+            answer = ai.answers.pop(0)
+            if isinstance(answer, int):
+                return aioweb.json_response({"error": "x"}, status=answer)
+            text = answer if isinstance(answer, str) else "```json\n" + json.dumps(answer) + "\n```"
+            last = {"type": "error", "error": "x"} if answer == "error" else {"type": "done", "answer": text, "threadId": "T"}
+            return aioweb.Response(text="".join(json.dumps(e) + "\n" for e in (
+                {"type": "start", "threadId": "T"}, {"type": "delta", "text": "{"}, last)))
+
+        async def delete(request):
+            ai.deleted.append(request.match_info["id"])
+            return aioweb.json_response({"ok": True})
+
+        app = aioweb.Application()
+        app.add_routes([aioweb.post("/chat", chat), aioweb.delete("/threads/{id}", delete)])
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        old = voice.API_URL, voice.API_TOKEN
+        voice.API_URL, voice.API_TOKEN = str(server.make_url("")).rstrip("/"), "secret"
+        self.addCleanup(lambda: (setattr(voice, "API_URL", old[0]), setattr(voice, "API_TOKEN", old[1])))
+        return ai
+
+    VOICE = {"file_id": "v", "file_unique_id": "v", "duration": 1}
+
+    def newest(self, chat):
+        return [mid for c, mid in self.tg.messages if c == chat][-1]
+
+    async def test_voice_becomes_a_task_after_confirmation(self):
+        await self.setup_groups()
+        ai = await self.ai_server()
+        ai.answers = [{"transcript": "فیچر <stt>", "title": "بالا آوردن STT", "priority": "urgent", "due": "+3",
+                       "assignees": [{"said": "Ali", "ids": [2]}, {"said": "رضا", "ids": []}], "checklist": ["a"]}]
+        await self.say(1, None, voice=self.VOICE)
+        mid = self.newest(1)
+        shown = self.tg.messages[(1, mid)]
+        did = db.q_one("SELECT id FROM v2_drafts")["id"]
+        self.assertEqual(ai.asked[0][1], ("voice.ogg", b"OggS-voice"))
+        self.assertIn("2: Ali (@ali)", ai.asked[0][0])
+        self.assertEqual(ai.deleted, ["T"])
+        for part in ("بالا آوردن STT", "فوری", fmt_jdate(today() + timedelta(days=3)), "«رضا»", "&lt;stt&gt;"):
+            self.assertIn(part, shown["text"])
+        # an unknown name has to be settled first, and nobody else can use the preview
+        self.assertNotIn("v:make", str(shown["kb"]))
+        await self.press(1, f"v:make:{did}", mid=mid)
+        await self.press(2, f"v:pick:{did}:2")
+        self.assertIsNone(db.q_one("SELECT * FROM v2_tasks"))
+        self.assertEqual(self.tg.texts(2), ["x"])
+        await self.press(1, f"v:pick:{did}:3", mid=mid)
+        self.assertIn("v:make", str(shown["kb"]))
+        # correction in text; a failed one keeps the draft
+        ai.answers = [502, {"title": "STT", "priority": "low", "due": "+5", "assignees": [
+            {"said": "Ali", "ids": [2]}, {"said": "Sara", "ids": [3]}], "checklist": []}]
+        for expected in ("❌", "کم"):
+            await self.press(1, f"v:fix:{did}", mid=mid)
+            self.assertIn("چی عوض بشه", shown["text"])
+            await self.say(1, "مهلتش ۵ روز")
+            self.assertIn(expected, shown["text"])
+        self.assertIn("بالا آوردن STT", ai.asked[-1][0])
+        self.assertIn("فیچر", shown["text"])  # still the original transcript
+        await self.press(1, f"v:make:{did}", mid=mid)
+        await self.press(1, f"v:make:{did}", mid=mid)
+        task, = db.q_all("SELECT * FROM v2_tasks")
+        self.assertEqual((task["title"], task["priority"], task["due_date"]),
+                         ("STT", 4, (today() + timedelta(days=5)).isoformat()))
+        self.assertEqual(db.assignee_ids(task["id"]), {2, 3})
+        self.assertTrue(any("به تو سپرد" in t for t in self.tg.texts(2)))
+        self.assertIsNone(db.get_state(1))
+
+    async def test_voice_failures(self):
+        ai = await self.ai_server()
+        ai.answers = [429, "error", "sorry, no", {"title": "", "transcript": "سلام"}]
+        for expected in ("شلوغه", "خطا داد", "قابل فهم نبود", "«سلام»"):
+            await self.say(2, None, voice=self.VOICE)
+            shown = self.tg.messages[(2, self.newest(2))]
+            self.assertIn(expected, shown["text"])
+            self.assertIn("v:retry:0", str(shown["kb"]))
+        self.assertEqual(len(ai.deleted), 3)  # also after a failed answer
+        ai.answers = [{"title": "x"}]  # answering the "new task" question
+        menu = (await self.app.bot.send_message(2, "menu")).message_id
+        await self.press(2, "m:new", mid=menu)
+        await self.say(2, None, voice=self.VOICE)
+        self.assertNotIn((2, menu), self.tg.messages)
+        self.assertIsNone(db.get_state(2))
+        did = db.q_one("SELECT id FROM v2_drafts")["id"]
+        await self.press(2, f"v:cancel:{did}", mid=self.newest(2))
+        self.assertIsNone(db.q_one("SELECT * FROM v2_drafts"))
+        self.assertIsNone(db.q_one("SELECT * FROM v2_tasks"))
+        voice.API_URL = ""  # not configured: a voice is an attachment, as before
+        await self.say(2, None, voice=self.VOICE)
+        self.assertIn("بسازم", self.tg.texts(2)[-1])
+
+    async def test_voice_answers_are_checked(self):
+        db.save_user(4, "active", name="علی رضایی")
+        db.save_user(5, "active", name="علي کریمی")
+        members = db.active_users()
+        number = {u["user_id"]: n for n, u in enumerate(members, 1)}
+
+        def people(said, *ids, old=None):
+            d = voice.parse_answer(json.dumps({"title": "t", "assignees": [{"said": said, "ids": list(ids)}]}), members, old)
+            return d["assignee_ids"], [sorted(p["ids"]) for p in d["unresolved"]]
+
+        self.assertEqual(people("آقای علی", number[4]), ([], [[4, 5]]))  # the AI picked one of two
+        self.assertEqual(people("علی رضایی", number[4], number[5]), ([4], []))
+        self.assertEqual(people("علی", number[5], old={"assignee_ids": [5], "transcript": ""}), ([5], []))
+        self.assertEqual(people("من", number[1]), ([1], []))
+        self.assertEqual(people("کسی", 99, 0, -1, "2", True), ([], [[]]))
+        draft = voice.parse_answer('{"title": ["x"], "title": "a", "due": "someday", "priority": 9, "assignees": 5}', members)
+        self.assertEqual((draft["due_date"], draft["bad_due"], draft["priority"]), (None, "someday", 3))
+        big = voice.parse_answer(json.dumps({"title": "ت" * 999, "description": "و" * 9999, "transcript": "ص" * 9999,
+                                             "checklist": ["چ" * 999] * 99, "assignees": [
+                                                 {"said": "ن" * 99, "ids": []}] * 99}), members)
+        self.assertLess(visible_len(cards.draft_view(1, big, db.get_user(1))[0]), 4096)
 
     def last_kb(self, chat):
         return str([m["kb"] for (c, _), m in self.tg.messages.items() if c == chat][-1])

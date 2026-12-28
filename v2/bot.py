@@ -30,6 +30,7 @@ from telegram.request import HTTPXRequest
 
 import cards
 import db
+import voice
 import web
 from util import LOCAL_TZ, esc, fa, now_iso, parse_date, split_text, today
 
@@ -59,6 +60,8 @@ SENDERS = {"photo": "send_photo", "video": "send_video", "animation": "send_anim
 EDITABLE = {"photo": InputMediaPhoto, "video": InputMediaVideo, "animation": InputMediaAnimation,
             "document": InputMediaDocument, "audio": InputMediaAudio}
 
+VOICE_HELP = ("\n• 🎙 یا اینجا توی pv ویس بفرست: کار، مهلت، فوریت و مسئول رو بگو؛ اول پیش‌نمایش میدم"
+              if voice.enabled() else "")
 HELP = f"""🤖 <b>تسک منیجر تیم</b>
 {cards.SEP}
 <b>➕ ساخت تسک</b>
@@ -69,7 +72,7 @@ HELP = f"""🤖 <b>تسک منیجر تیم</b>
 • مسئول: @username یا #اسم (فاصله = _ مثل #علی_رضایی)؛ چند نفر هم میشه
 • خط اول عنوان، خط‌های بعدی توضیحات، خط‌هایی که با - شروع بشن چک‌لیست
 • توی توضیحات هم #اسم لینک اون نفر میشه و #فوری یا #فردا حساب میشن
-• عکس و فایل با کپشن هم قبوله؛ عکس‌ها توی خود کارت نشون داده میشن
+• عکس و فایل با کپشن هم قبوله؛ عکس‌ها توی خود کارت نشون داده میشن{VOICE_HELP}
 
 <b>🔁 روند</b>: 📋 Todo ← 🔄 Doing ← ✅ Done
 هر کس فقط تسک خودش رو مدیریت می‌کنه؛ ادمین‌ها همه رو.
@@ -367,7 +370,8 @@ PROMPTS = {
 }
 NEW_PROMPT = ("➕ <b>تسک جدید</b>\nعنوانش رو بنویس و بفرست (عکس و فایل هم میشه).\n"
               "مسئول و مهلت رو بعدش با دکمه می‌پرسم.\n\n"
-              "یا همه رو یکجا بنویس:\n<code>طراحی صفحه لاگین #فوری @ali #فردا</code>")
+              "یا همه رو یکجا بنویس:\n<code>طراحی صفحه لاگین #فوری @ali #فردا</code>"
+              + ("\n\n🎙 یا همه رو توی یه ویس بگو." if voice.enabled() else ""))
 
 
 def prompt_view(action, task=None, error=""):
@@ -678,11 +682,147 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await delete_quietly(message)
         return
     state = db.get_state(user["user_id"])
+    if state and state["action"] == "vfix":
+        await correct_draft(context, message, user, state)
+        return
+    if message.voice and voice.enabled() and (not state or state["action"] == "new"):
+        db.clear_state(user["user_id"])
+        if state and state["message_id"]:  # the "new task" question is answered by the preview
+            await remove_card(context.bot, message.chat_id, state["message_id"], "⬇️")
+        sent = await message.reply_text(LISTENING, reply_to_message_id=message.message_id)
+        context.application.create_task(draft_from_voice(context, user, message, sent.message_id))
+        return
     if state:
         await apply_state(update, context, user, state)
         return
     await message.reply_text("این رو به عنوان تسک بسازم؟", reply_to_message_id=message.message_id, reply_markup=cards.kb([
         [cards.B("➕ آره، بسازش", callback_data="m:make"), cards.B("نه، منو", callback_data="m:home")]]))
+
+
+# ---- tasks from voice messages: preview first, created only by the "create" button ----
+
+LISTENING = "🎙 دارم گوش میدم…"
+FIX_PROMPT = "✏️ چی عوض بشه؟ بنویس یا ویس بفرست.\nمثال: مهلتش رو بکن ۵ روز، سارا رو هم اضافه کن"
+
+
+async def download_voice(context, message):
+    if (message.voice.file_size or 0) > voice.MAX_BYTES:
+        raise voice.VoiceError("ویس خیلی بلنده؛ کوتاه‌ترش کن.")
+    try:
+        file = await context.bot.get_file(message.voice.file_id)
+        return bytes(await file.download_as_bytearray())
+    except TelegramError as exc:
+        logger.warning("Cannot download voice: %s", exc)
+        raise voice.VoiceError("ویس رو نتونستم از تلگرام بگیرم.") from exc
+
+
+async def draft_from_voice(context, user, message, shown_id):
+    """Runs in the background: the AI may need a minute and other people must not wait for it."""
+    try:
+        draft = await voice.make_draft(user, await download_voice(context, message), message.caption or "")
+    except voice.VoiceError as exc:
+        view = f"❌ {esc(exc)}", cards.kb([
+            [cards.B("🔁 دوباره", callback_data="v:retry:0")],
+            [cards.B("📎 تسک با خود ویس", callback_data="m:make"), cards.B("« منو", callback_data="m:home")]])
+    else:
+        view = cards.draft_view(db.add_draft(user["user_id"], draft), draft, user)
+    await edit_card(context.bot, message.chat_id, shown_id, *view)
+
+
+async def correct_draft(context, message, user, state):
+    """Private message that says what to change in a preview."""
+    uid, draft_id, shown_id = user["user_id"], state["task_id"], state["message_id"]
+    draft, text = db.get_draft(draft_id, uid), (message.text or message.caption or "").strip()
+    if draft and not text and not message.voice:
+        await edit_card(context.bot, message.chat_id, shown_id, *fix_view(draft_id, "فقط متن یا ویس قبوله."))
+        await delete_quietly(message)
+        return
+    db.clear_state(uid)
+    if not draft:
+        await message.reply_text("این پیش‌نمایش دیگه نیست؛ دوباره ویس بفرست.")
+        return
+    shown_id = await edit_card(context.bot, message.chat_id, shown_id, "⏳ دارم اصلاحش می‌کنم…", None)
+    if not shown_id:
+        shown_id = (await message.reply_text("⏳ دارم اصلاحش می‌کنم…")).message_id
+
+    async def work():
+        error, fresh = "", draft
+        try:
+            audio = await download_voice(context, message) if message.voice else None
+            fresh = await voice.make_draft(user, audio, text, draft)
+            db.save_draft(draft_id, fresh)
+        except voice.VoiceError as exc:
+            error = str(exc)
+        await edit_card(context.bot, message.chat_id, shown_id, *cards.draft_view(draft_id, fresh, user, error))
+        await delete_quietly(message)
+
+    context.application.create_task(work())
+
+
+def fix_view(draft_id, error=""):
+    return ((f"❌ {error}\n\n" if error else "") + FIX_PROMPT,
+            cards.kb([[cards.B("✖️ انصراف", callback_data=f"v:open:{draft_id}")]]))
+
+
+async def on_draft_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, action, raw_id, *rest = q.data.split(":")
+    user, draft_id = db.active_user(q.from_user.id), int(raw_id)
+    if not user or q.message.chat.type != ChatType.PRIVATE:
+        await q.answer("⛔️ دسترسی نداری.", show_alert=True)
+        return
+    uid, source = user["user_id"], q.message.reply_to_message
+
+    async def show(text, markup=None, media=None):
+        await edit_card(context.bot, q.message.chat_id, q.message.message_id, text, markup, media)
+
+    if action == "retry":
+        if not (source and source.voice and voice.enabled()):
+            await q.answer("اون ویس پیدا نشد؛ دوباره بفرستش.", show_alert=True)
+            return
+        await q.answer()
+        await show(LISTENING)
+        context.application.create_task(draft_from_voice(context, user, source, q.message.message_id))
+        return
+    draft = db.get_draft(draft_id, uid)
+    if not draft:
+        await q.answer("این پیش‌نمایش دیگه معتبر نیست.", show_alert=True)
+        return
+    state = db.get_state(uid)
+    if state and state["action"] == "vfix" and state["task_id"] == draft_id:
+        db.clear_state(uid)
+
+    if action == "make" and not draft["unresolved"]:
+        if not db.drop_draft(draft_id, uid):
+            return
+        await q.answer("✅ ساخته شد")
+        task_id = await create_task(
+            context, user, "", title=draft["title"], description=draft["description"], priority=draft["priority"],
+            due_date=draft["due_date"], checklist=draft["checklist"],
+            assignee_ids=[i for i in draft["assignee_ids"] if db.active_user(i)])
+        await show(*cards.wizard_view(db.get_task(task_id), user))  # asks for a missing assignee or deadline
+        if source:
+            await delete_quietly(source)
+    elif action == "cancel":
+        db.drop_draft(draft_id, uid)
+        await q.answer("لغو شد")
+        await show(*cards.home_view(user))
+    elif action == "fix":
+        await q.answer()
+        db.set_state(uid, "vfix", draft_id, q.message.message_id)
+        await show(*fix_view(draft_id))
+    else:
+        if action == "pick" and draft["unresolved"] and rest:
+            chosen = int(rest[0])
+            if chosen and not db.active_user(chosen):
+                await q.answer("این کاربر دیگه فعال نیست.", show_alert=True)
+                return
+            draft["unresolved"].pop(0)
+            if chosen and chosen not in draft["assignee_ids"]:
+                draft["assignee_ids"].append(chosen)
+            db.save_draft(draft_id, draft)
+        await q.answer()
+        await show(*cards.draft_view(draft_id, draft, user))
 
 
 async def delete_quietly(message):
@@ -1170,6 +1310,7 @@ async def evening_job(context: ContextTypes.DEFAULT_TYPE):
 
 async def nightly_job(context: ContextTypes.DEFAULT_TYPE):
     """Cards somebody deleted get posted again."""
+    db.drop_old_drafts()
     await sync_all(context.bot, "'todo','doing'")
 
 
@@ -1213,6 +1354,7 @@ def add_handlers(app):
         app.add_handler(CommandHandler(names, fn, filters=new_only))
     app.add_handler(CallbackQueryHandler(on_task_button, pattern=r"^t:\w+:\d+(:\w+)?$"))
     app.add_handler(CallbackQueryHandler(on_menu_button, pattern=r"^m:(home|new|make|all|team|list:\w+:\d+)$"))
+    app.add_handler(CallbackQueryHandler(on_draft_button, pattern=r"^v:(retry|make|fix|cancel|open|pick):\d+(:\d+)?$"))
     app.add_handler(CallbackQueryHandler(on_user_button, pattern=r"^u:(list|panel|digest|sync|(view|member|admin|block|rename):\d+)$"))
     content = new_only & ~filters.COMMAND & (
         filters.TEXT | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.Document.ALL
